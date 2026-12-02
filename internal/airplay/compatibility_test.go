@@ -53,6 +53,8 @@ func TestReceiverCompatibilityUsesIndependentCapabilities(t *testing.T) {
 func TestFeature59OnlyControlsInitialAudioDescriptorLayout(t *testing.T) {
 	withFeature := receiverWithFeatures(featureAudioStreamConnectionSetup)
 	withoutFeature := receiverWithFeatures()
+	coreUtilsWithFeature := receiverWithFeatures(43, featureAudioStreamConnectionSetup)
+	coreUtilsWithoutFeature := receiverWithFeatures(43)
 
 	for _, test := range []struct {
 		name       string
@@ -64,7 +66,7 @@ func TestFeature59OnlyControlsInitialAudioDescriptorLayout(t *testing.T) {
 		{
 			name: "encrypted feature 59",
 			info: &withFeature, encrypted: true,
-			wantLayout: audioLayoutStreamConnections, wantRoots: fairPlayDescriptorOnly,
+			wantLayout: audioLayoutStreamConnections, wantRoots: fairPlaySessionRoot,
 		},
 		{
 			name:       "plaintext feature 59",
@@ -74,6 +76,16 @@ func TestFeature59OnlyControlsInitialAudioDescriptorLayout(t *testing.T) {
 		{
 			name: "encrypted without feature 59",
 			info: &withoutFeature, encrypted: true,
+			wantLayout: audioLayoutControlPort, wantRoots: fairPlaySessionRoot,
+		},
+		{
+			name: "CoreUtils with feature 59",
+			info: &coreUtilsWithFeature, encrypted: true,
+			wantLayout: audioLayoutStreamConnections, wantRoots: fairPlayDescriptorOnly,
+		},
+		{
+			name: "CoreUtils without feature 59",
+			info: &coreUtilsWithoutFeature, encrypted: true,
 			wantLayout: audioLayoutControlPort, wantRoots: fairPlayDescriptorOnly,
 		},
 		{
@@ -280,13 +292,33 @@ func TestUnsupportedScreenAudioFormatDoesNotBlockVideoOnlySession(t *testing.T) 
 	}
 }
 
-func TestAudioSecurityUsesNegotiatedEncryption(t *testing.T) {
-	legacyFeature := receiverWithFeatures()
-	if got := mustCompatibility(t, &legacyFeature, false).audioSecurity; got != audioSecurityLegacyAES {
-		t.Fatalf("plaintext audio security = %d, want legacy AES", got)
+// Port of omarroth/doubletake 85a56d7: media security follows the CoreUtils
+// capability, not control-channel encryption. Unlike upstream, an encrypted
+// session without /info keeps this port's established CoreUtils assumption.
+func TestMediaSecurityRequiresCoreUtilsCapability(t *testing.T) {
+	legacy := receiverWithFeatures(27)
+	noCapabilities := receiverWithFeatures()
+	for _, encrypted := range []bool{false, true} {
+		for name, info := range map[string]*ReceiverInfo{"legacy": &legacy, "no capabilities": &noCapabilities} {
+			if got := mustCompatibility(t, info, encrypted); got.audioSecurity != audioSecurityLegacyAES || got.fairPlayRoots != fairPlaySessionRoot || got.recordBeforeMediaSetup != !encrypted {
+				t.Fatalf("%s receiver with encrypted=%t selected media policy %+v", name, encrypted, got)
+			}
+		}
 	}
-	if got := mustCompatibility(t, &legacyFeature, true).audioSecurity; got != audioSecurityChaCha {
-		t.Fatalf("encrypted audio security = %d, want ChaCha", got)
+	if got := mustCompatibility(t, nil, false); got.audioSecurity != audioSecurityLegacyAES || got.fairPlayRoots != fairPlaySessionRoot || !got.recordBeforeMediaSetup {
+		t.Fatalf("plaintext unknown receiver selected media policy %+v", got)
+	}
+	if got := mustCompatibility(t, nil, true); got.audioSecurity != audioSecurityChaCha || got.fairPlayRoots != fairPlayDescriptorOnly || !got.recordBeforeMediaSetup {
+		t.Fatalf("encrypted unknown receiver selected media policy %+v", got)
+	}
+	for _, bit := range []uint{38, 43, 46, 48} {
+		info := receiverWithFeatures(bit)
+		if got := mustCompatibility(t, &info, false); got.audioSecurity != audioSecurityLegacyAES || got.fairPlayRoots != fairPlaySessionRoot || !got.recordBeforeMediaSetup {
+			t.Fatalf("plaintext capability %d selected media policy %+v", bit, got)
+		}
+		if got := mustCompatibility(t, &info, true); got.audioSecurity != audioSecurityChaCha || got.fairPlayRoots != fairPlayDescriptorOnly || !got.recordBeforeMediaSetup {
+			t.Fatalf("encrypted capability %d selected media policy %+v", bit, got)
+		}
 	}
 }
 

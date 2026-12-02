@@ -850,6 +850,13 @@ func (i *ReceiverInfo) usesModernPairing() bool {
 	return coreUtils && !thirdParty
 }
 
+// supportsCoreUtilsPairing reports the capability Apple's sender uses to choose
+// a CoreUtils (ChaCha20-Poly1305) media key holder. Legacy HKP type 3 HAP can
+// encrypt the control connection while media still uses FairPlay/AES.
+func (i *ReceiverInfo) supportsCoreUtilsPairing() bool {
+	return i != nil && (i.HasFeature(38) || i.HasFeature(43) || i.HasFeature(46) || i.HasFeature(48))
+}
+
 func (i *ReceiverInfo) PrefersLegacyPairing() bool {
 	return i != nil && !i.usesModernPairing()
 }

@@ -157,7 +157,17 @@ func NewBroadcastCaptureWithFrameRate(src *ScreenCapture, fps int) *BroadcastCap
 // returning an already-finished sink, preserving the no-cross-target-stall
 // invariant even if a caller accidentally mixes the two modes.
 func (bc *BroadcastCapture) AddSink() *BroadcastSink {
+	return bc.AddSinkWithPlayoutLead(0)
+}
+
+// AddSinkWithPlayoutLead is AddSink for a receiver with a negotiated video
+// playout lead. Its queue may then hold encoded pictures up to that lead
+// (at least the shared 250 ms burst allowance, at most 2 s), so a sender stall
+// the receiver can absorb does not disconnect it. The byte and chunk bounds
+// still cap memory. Port of omarroth/doubletake 02f8066.
+func (bc *BroadcastCapture) AddSinkWithPlayoutLead(playoutLead time.Duration) *BroadcastSink {
 	s := newBroadcastSinkWithPolicy(bc, false)
+	s.maxFrameQueueDuration = sharedQueueBudget(broadcastSinkFrameQueueDuration, playoutLead)
 	bc.mu.Lock()
 	if bc.stopped || bc.exclusive {
 		bc.mu.Unlock()

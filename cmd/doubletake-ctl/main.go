@@ -2,12 +2,14 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
 
 	"doubletake/internal/daemon"
 	"doubletake/internal/daemon/daemonclient"
+	"doubletake/internal/version"
 )
 
 func main() {
@@ -15,10 +17,18 @@ func main() {
 	fs.SetOutput(os.Stderr)
 	socketPath := fs.String("socket", daemon.DefaultSocketPath(), "daemon control endpoint")
 	noAudio := fs.Bool("no-audio", false, "do not stream audio for a new connection")
+	showVersion := fs.Bool("version", false, "show version and exit")
 	fs.Usage = usage
 
 	if err := fs.Parse(os.Args[1:]); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return
+		}
 		os.Exit(2)
+	}
+	if *showVersion {
+		fmt.Printf("doubletake-ctl %s\n", version.String())
+		return
 	}
 
 	args := fs.Args()
@@ -107,5 +117,5 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintf(os.Stderr, "Usage: doubletake-ctl [-socket endpoint] [-no-audio] <command> [args]\n\nCommands:\n  status                              Show daemon state and all active streams\n  discover                            Discover AirPlay devices on the network\n  devices                             List cached discovered devices\n  connect [target] [PIN-or-password]  Start mirroring (to target IP, or first free device)\n  pin <PIN-or-password>               Submit pairing credentials for a waiting device\n  disconnect [target]                 Stop mirroring (all streams, or only the given IP)\n  freeze [target]                     Hold the current picture\n  unfreeze [target]                   Resume live video\n  mute [target]                       Mute mirrored audio (all streams, or only the given IP)\n  unmute [target]                     Unmute mirrored audio (all streams, or only the given IP)\n\nFlags:\n  -socket endpoint                    Override daemon control endpoint (default: %s)\n  -no-audio                           Do not stream audio for a new connection\n", daemon.DefaultSocketPath())
+	fmt.Fprintf(os.Stderr, "Usage: doubletake-ctl [-socket endpoint] [-no-audio] <command> [args]\n\nCommands:\n  status                              Show daemon state and all active streams\n  discover                            Discover AirPlay devices on the network\n  devices                             List cached discovered devices\n  connect [target] [PIN-or-password]  Start mirroring (to target IP, or first free device)\n  pin <PIN-or-password>               Submit pairing credentials for a waiting device\n  disconnect [target]                 Stop mirroring (all streams, or only the given IP)\n  freeze [target]                     Hold the current picture\n  unfreeze [target]                   Resume live video\n  mute [target]                       Mute mirrored audio (all streams, or only the given IP)\n  unmute [target]                     Unmute mirrored audio (all streams, or only the given IP)\n\nFlags:\n  -socket endpoint                    Override daemon control endpoint (default: %s)\n  -no-audio                           Do not stream audio for a new connection\n  -version                            Show version and exit\n", daemon.DefaultSocketPath())
 }

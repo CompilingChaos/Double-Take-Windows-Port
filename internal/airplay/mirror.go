@@ -36,6 +36,11 @@ const (
 	modernAirPlaySourceVersion = "980.71.1"
 
 	asyncPTPClockWaitTimeout = 2 * time.Second
+
+	// receiverVolumeRequestTimeout bounds a mute or volume change. The request
+	// shares the control connection with /feedback, so a long wait would
+	// starve the keepalive. Port of omarroth/doubletake 5589694.
+	receiverVolumeRequestTimeout = 3 * time.Second
 	// failedMirrorSetupTeardownTimeout bounds the cleanup of a failed setup, so
 	// it cannot turn a startup error into another 30-second wait.
 	failedMirrorSetupTeardownTimeout = 2 * time.Second
@@ -326,13 +331,6 @@ func (s *MirrorSession) SetFrozen(frozen bool) {
 // Frozen reports whether video delivery is currently paused on one picture.
 func (s *MirrorSession) Frozen() bool {
 	return s != nil && s.frozen.Load()
-}
-
-func selectAudioSecurityMode(encrypted bool) audioSecurityMode {
-	if encrypted {
-		return audioSecurityChaCha
-	}
-	return audioSecurityLegacyAES
 }
 
 type mirrorSetupRequest struct {
@@ -954,7 +952,10 @@ func (c *AirPlayClient) setupMirrorSessionAttempt(ctx context.Context, cfg Strea
 		// RECORD has prepared the media session. A control-first session can do
 		// that before creating its audio stream. Peers requiring streams first
 		// explicitly reject this state with 455; retain their late-RECORD path.
-		if !cfg.NoAudio && !skipRecord {
+		// With HAP control and legacy AES media, video must receive its stream
+		// keys before RECORD starts the decoder, even if the receiver would
+		// accept an earlier RECORD, so that session records after stream setup.
+		if !cfg.NoAudio && !skipRecord && policy.recordBeforeMediaSetup {
 			if err := recordSession(); err != nil {
 				var statusErr *HTTPStatusError
 				if !errors.As(err, &statusErr) || statusErr.StatusCode != 455 {
@@ -1120,10 +1121,16 @@ func (c *AirPlayClient) setupMirrorSessionAttempt(ctx context.Context, cfg Strea
 		},
 	}
 
-	// Encryption keys: shk/shiv go inside the video stream descriptor
+	// Encryption keys go inside the video stream descriptor. On plaintext
+	// control, a FairPlay receiver gets its key from the session root's ekey;
+	// sending shk as well would expose the derived key on the network. Peers
+	// without FairPlay need the descriptor key to use legacy AES.
+	// Port of omarroth/doubletake c765541.
 	if encKey != nil {
-		videoStreamDesc["shk"] = encKey
 		videoStreamDesc["shiv"] = encIV
+		if c.encrypted || c.fpKey == nil {
+			videoStreamDesc["shk"] = encKey
+		}
 	}
 
 	// Audio SETUP has established the session in both negotiated orderings. The
@@ -1237,9 +1244,10 @@ func (c *AirPlayClient) setupMirrorSessionAttempt(ctx context.Context, cfg Strea
 		mediaClock:     clock,
 	}
 
-	// Set up the video cipher. Encrypted pair-verify uses ChaCha20-Poly1305 with
-	// an HKDF-derived key; plaintext pair-verify uses AES-CTR.
-	if encKey != nil && c.encrypted && ((c.PairKeys != nil && len(c.PairKeys.SharedSecret) > 0) || c.fpAesKey != nil) {
+	// Set up the video cipher. Video and audio use the same negotiated media key
+	// holder, independently of control-channel encryption: a CoreUtils session
+	// uses ChaCha20-Poly1305 with an HKDF-derived key, a legacy one AES-CTR.
+	if encKey != nil && policy.audioSecurity == audioSecurityChaCha && ((c.PairKeys != nil && len(c.PairKeys.SharedSecret) > 0) || c.fpAesKey != nil) {
 		// ChaCha20-Poly1305 path: HKDF-SHA512 key derivation.
 		// The receiver's _GetDataStreamSecurityKeys calls the FP helper's HKDF method.
 		// The sender side uses PairingSessionDeriveKey via the PairingClient, which
@@ -2577,6 +2585,14 @@ func (s *MirrorSession) HasAudio() bool {
 	return s.audioStream != nil
 }
 
+// VideoPlayoutLead reports the negotiated capture-to-display lead for video.
+func (s *MirrorSession) VideoPlayoutLead() time.Duration {
+	if s == nil {
+		return 0
+	}
+	return s.timestampBias
+}
+
 // AudioEnabled reports whether this session sends audio. A session started
 // without audio -- by request, or because the receiver accepts only a codec
 // this build cannot encode -- still negotiates AirPlay's screen-audio stream,
@@ -2610,10 +2626,29 @@ func (s *MirrorSession) SetAudioVolume(volume int, muted bool) error {
 		return fmt.Errorf("audio volume %d is out of range", volume)
 	}
 
-	if _, _, err := s.client.rtspRequest("SET_PARAMETER", s.sessionURI, "text/parameters", audioVolumeBodyForLevel(volume, muted), nil); err != nil {
+	if err := s.requestReceiverVolume(audioVolumeBodyForLevel(volume, muted)); err != nil {
 		return fmt.Errorf("set audio volume=%d muted=%t: %w", volume, muted, err)
 	}
 	return nil
+}
+
+// requestReceiverVolume sends a bounded volume SET_PARAMETER. A receiver
+// which answers with a complete status (for example 400) leaves the control
+// connection usable, so playback continues. Any other failure, such as a
+// timeout or a partial reply, leaves the sequential control connection out of
+// step with its responses; the stream then ends with this error instead of
+// continuing on a connection whose next reply would be misattributed.
+func (s *MirrorSession) requestReceiverVolume(parameters []byte) error {
+	_, _, err := s.client.rtspRequestWithTimeout("SET_PARAMETER", s.sessionURI, "text/parameters", parameters, nil, receiverVolumeRequestTimeout)
+	if err == nil {
+		return nil
+	}
+	var statusErr *HTTPStatusError
+	if !errors.As(err, &statusErr) {
+		_ = s.client.Close()
+		s.failStream(fmt.Errorf("receiver volume request: %w", err))
+	}
+	return err
 }
 
 func audioVolumeBody(muted bool) []byte {

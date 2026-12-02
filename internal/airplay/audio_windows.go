@@ -5,6 +5,7 @@ package airplay
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -37,7 +38,16 @@ const (
 	waveFormatExtensibleTag = 0xfffe
 
 	referenceTime100ms = 1000000
+
+	// AUDCLNT_E_BUFFER_ERROR: GetBuffer could not hand out the packet on this
+	// pass. The data stays queued in the endpoint buffer.
+	audclntEBufferError = 0x88890018
 )
+
+// errWASAPIBufferUnavailable reports a transient GetBuffer failure. The
+// capture loop retries on its next pass instead of ending audio for the rest
+// of the session. Port of omarroth/doubletake 17cc18a.
+var errWASAPIBufferUnavailable = errors.New("WASAPI capture buffer temporarily unavailable")
 
 var (
 	ole32                  = windows.NewLazySystemDLL("ole32.dll")
@@ -345,6 +355,7 @@ func runWASAPILoopback(ctx context.Context, queue *timestampedPCMQueue, ready ch
 	}()
 
 	logged := false
+	bufferErrors := 0
 	ready <- nil
 
 	timeline := newWindowsCaptureTimeline(format.SamplesPerSec, queue)
@@ -366,6 +377,14 @@ func runWASAPILoopback(ctx context.Context, queue *timestampedPCMQueue, ready ch
 		}
 
 		packet, err := captureClient.getBuffer()
+		if errors.Is(err, errWASAPIBufferUnavailable) {
+			bufferErrors++
+			if bufferErrors == 1 || bufferErrors%100 == 0 {
+				dbg("[AUDIO] WASAPI GetBuffer was temporarily unavailable; retrying (%d so far)", bufferErrors)
+			}
+			time.Sleep(2 * time.Millisecond)
+			continue
+		}
 		if err != nil {
 			return err
 		}
@@ -628,6 +647,9 @@ func (c *iAudioCaptureClient) getBuffer() (capturePacket, error) {
 		uintptr(unsafe.Pointer(&packet.devicePosition)),
 		uintptr(unsafe.Pointer(&packet.qpcPosition)),
 	)
+	if uint32(hr) == audclntEBufferError {
+		return capturePacket{}, errWASAPIBufferUnavailable
+	}
 	if failed(hr) {
 		return capturePacket{}, fmt.Errorf("GetBuffer: %s", hresultString(hr))
 	}

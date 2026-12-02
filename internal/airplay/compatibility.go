@@ -21,12 +21,18 @@ const (
 )
 
 type receiverCompatibility struct {
-	timing           string
+	timing string
+	// audioSecurity selects the media key holder for audio and video alike:
+	// ChaCha20-Poly1305 for CoreUtils sessions, FairPlay/AES otherwise.
 	audioSecurity    audioSecurityMode
 	audioConnections audioConnectionLayout
 	audioCodec       AudioCodec
 	audioRFC2198     bool
 	fairPlayRoots    fairPlayRootPlacement
+	// recordBeforeMediaSetup permits the control-first RECORD before the audio
+	// stream SETUP. Legacy AES video over HAP control must receive its keys
+	// before RECORD starts the decoder, so it records after stream setup.
+	recordBeforeMediaSetup bool
 }
 
 func isMacReceiver(info *ReceiverInfo) bool {
@@ -65,17 +71,27 @@ func compatibilityForReceiver(info *ReceiverInfo, encrypted, audioEnabled bool) 
 		// rejecting a usable video path for an audio mask it will never consume.
 		audioCodec = AudioCodecALAC
 	}
+	// Apple's apsession_createKeyHolder selects media security from the
+	// SupportsCoreUtilsPairingAndEncryption capability, not from control-channel
+	// encryption. Legacy HKP type 3 HAP (for example an Apple TV 3 that was
+	// paired over HAP) encrypts control but still requires FairPlay/AES media.
+	// Without /info the capability is unknown; keep the CoreUtils assumption
+	// for encrypted sessions there. Port of omarroth/doubletake 85a56d7.
+	coreUtilsMedia := encrypted && (info == nil || info.supportsCoreUtilsPairing())
 	policy := receiverCompatibility{
-		timing:           timingProtocolNTP,
-		audioSecurity:    selectAudioSecurityMode(encrypted),
-		audioConnections: audioLayoutControlPort,
-		audioCodec:       audioCodec,
-		fairPlayRoots:    fairPlaySessionRoot,
+		timing:                 timingProtocolNTP,
+		audioSecurity:          audioSecurityLegacyAES,
+		audioConnections:       audioLayoutControlPort,
+		audioCodec:             audioCodec,
+		fairPlayRoots:          fairPlaySessionRoot,
+		recordBeforeMediaSetup: !encrypted || coreUtilsMedia,
 	}
-	if encrypted {
-		// An encrypted HAP pair-verify session has a CoreUtils key holder. Stream
-		// descriptors carry the key references; legacy root ekey/eiv fields are
-		// neither needed nor part of that setup form.
+	if coreUtilsMedia {
+		// A CoreUtils key holder carries its key references in the stream
+		// descriptors; legacy root ekey/eiv fields are neither needed nor part
+		// of that setup form. A legacy key holder keeps them at the session root
+		// even when HAP encrypts the control connection.
+		policy.audioSecurity = audioSecurityChaCha
 		policy.fairPlayRoots = fairPlayDescriptorOnly
 	}
 

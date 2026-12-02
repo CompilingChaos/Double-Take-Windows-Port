@@ -1347,7 +1347,7 @@ func (d *Daemon) connectAndStream(ctx context.Context, entry *activeStream, targ
 	}
 	// Attach only after SETUP succeeds. This avoids buffering encoded data for a
 	// receiver which is still pairing, prompting, or negotiating its media ports.
-	sink := broadcast.AddSink()
+	sink := broadcast.AddSinkWithPlayoutLead(session.VideoPlayoutLead())
 	current.state = StateStreaming
 	current.session = session
 	current.client = client
