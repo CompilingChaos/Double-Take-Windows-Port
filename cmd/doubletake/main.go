@@ -20,6 +20,7 @@ import (
 
 	"doubletake/internal/airplay"
 	"doubletake/internal/daemon"
+	"doubletake/internal/version"
 )
 
 var errSelectionCancelled = errors.New("selection cancelled")
@@ -58,6 +59,7 @@ func main() {
 
 func run() int {
 	flag.CommandLine = flag.NewFlagSet(os.Args[0], flag.ContinueOnError)
+	showVersion := flag.Bool("version", false, "Show version and exit")
 	target := flag.String("target", "", "AirPlay receiver IP address or hostname (skip discovery)")
 	port := flag.Int("port", 7000, "AirPlay port")
 	var credentialFlag string
@@ -90,6 +92,10 @@ func run() int {
 			return 0
 		}
 		return 2
+	}
+	if *showVersion {
+		fmt.Printf("doubletake %s\n", version.String())
+		return 0
 	}
 	if err := airplay.ValidateHWAccel(*hwaccel); err != nil {
 		fatalf("invalid -hwaccel: %v", err)

@@ -1008,6 +1008,12 @@ func (c *AirPlayClient) rawRequest(method, path, contentType string, body []byte
 
 // rtspRequest sends an RTSP/1.0 request (used after pairing for mirror setup).
 func (c *AirPlayClient) rtspRequest(method, uri, contentType string, body []byte, extraHeaders map[string]string) ([]byte, map[string]string, error) {
+	return c.rtspRequestWithTimeout(method, uri, contentType, body, extraHeaders, 0)
+}
+
+// rtspRequestWithTimeout is rtspRequest with a bound on each wait for a
+// response; zero keeps the default.
+func (c *AirPlayClient) rtspRequestWithTimeout(method, uri, contentType string, body []byte, extraHeaders map[string]string, timeout time.Duration) ([]byte, map[string]string, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -1016,13 +1022,13 @@ func (c *AirPlayClient) rtspRequest(method, uri, contentType string, body []byte
 		extraHeaders = withHeader(extraHeaders, "Authorization", authHdr)
 	}
 
-	respBody, respHeaders, err := c.rtspRequestOnce(method, uri, contentType, body, extraHeaders)
+	respBody, respHeaders, err := c.rtspRequestOnceWithTimeout(method, uri, contentType, body, extraHeaders, timeout)
 	var authHdr string
 	var retry bool
 	authHdr, retry, err = c.digestRetryHeader(method, uri, respHeaders, err)
 	if retry {
 		dbg("[RTSP] 401 digest challenge on %s %s, retrying with credentials", method, uri)
-		respBody, respHeaders, err = c.rtspRequestOnce(method, uri, contentType, body, withHeader(extraHeaders, "Authorization", authHdr))
+		respBody, respHeaders, err = c.rtspRequestOnceWithTimeout(method, uri, contentType, body, withHeader(extraHeaders, "Authorization", authHdr), timeout)
 		c.logIfAuthRejected(method, uri, err)
 	}
 	return respBody, respHeaders, err

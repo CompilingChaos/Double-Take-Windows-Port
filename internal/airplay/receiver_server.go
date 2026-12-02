@@ -37,6 +37,13 @@ const (
 	ReceiverProfileAppleTV3  ReceiverProfile = "appletv3"
 	ReceiverProfileUxPlay    ReceiverProfile = "uxplay"
 	ReceiverProfileAirServer ReceiverProfile = "airserver"
+
+	// receiverProfileAppleTV3HAP is a test-only variant of the Apple TV 3
+	// preset which refuses raw pairing and pairs over legacy HKP type 3 HAP.
+	// Its control connection is encrypted while media stays FairPlay/AES with
+	// the unmixed key (omarroth/doubletake 85a56d7). It is not offered by the
+	// test receiver command.
+	receiverProfileAppleTV3HAP ReceiverProfile = "appletv3-hap"
 )
 
 // ReceiverAuthMode controls which stages require the single configured Code.
@@ -402,6 +409,14 @@ func receiverProfile(profile ReceiverProfile) (receiverProfileSpec, error) {
 			fairPlayRootKeys:       true,
 			legacyVideoKey:         receiverLegacyVideoRaw,
 		}, nil
+	case receiverProfileAppleTV3HAP:
+		spec, err := receiverProfile(ReceiverProfileAppleTV3)
+		if err != nil {
+			return receiverProfileSpec{}, err
+		}
+		spec.name = "doubletake legacy HAP Apple TV test receiver"
+		spec.pairing = receiverPairingLegacyHAP
+		return spec, nil
 	case ReceiverProfileUxPlay:
 		return receiverProfileSpec{
 			name:                   "doubletake UxPlay-compatible test receiver",
@@ -1332,13 +1347,16 @@ func (c *receiverConnection) configureLegacyVideo(stream map[string]any) error {
 	if mode == receiverLegacyVideoNone {
 		return nil
 	}
-	mode = receiverLegacyVideoRaw
-	if c.legacyPairDerive {
-		mode = receiverLegacyVideoMixed
+	if c.hap == nil {
+		// Raw pair-verify: the receiver follows the X-Apple-PD request header.
+		mode = receiverLegacyVideoRaw
+		if c.legacyPairDerive {
+			mode = receiverLegacyVideoMixed
+		}
 	}
-	if c.hap != nil {
-		return fmt.Errorf("legacy AES video profile unexpectedly uses HAP control")
-	}
+	// Legacy HAP control keeps the profile's own key mode. An old receiver may
+	// accept X-Apple-PD without implementing the transformation, so following
+	// the sender's request here would hide a real key mismatch.
 	if c.fairplay == nil {
 		return fmt.Errorf("legacy AES video requires FairPlay SAP")
 	}
@@ -1354,8 +1372,13 @@ func (c *receiverConnection) configureLegacyVideo(stream map[string]any) error {
 		return err
 	}
 
-	streamKey := plistBytes(stream["shk"])
-	if len(streamKey) != len(masterKey) || !bytes.Equal(streamKey, masterKey) {
+	// The receiver derives the key from the session root's ekey. On plaintext
+	// control a sender must not repeat the derived key as shk.
+	if c.hap == nil {
+		if _, present := stream["shk"]; present {
+			return fmt.Errorf("legacy video sent its stream key over plaintext control")
+		}
+	} else if !bytes.Equal(plistBytes(stream["shk"]), masterKey) {
 		return fmt.Errorf("legacy video shk does not match the authenticated FairPlay session key")
 	}
 	streamIV := plistBytes(stream["shiv"])

@@ -143,11 +143,17 @@ func TestReceiverServerFallsBackWhenPTPClockIdentityIsMissing(t *testing.T) {
 }
 
 func TestReceiverServerDecryptsLegacyFairPlayVideo(t *testing.T) {
-	for _, profile := range []ReceiverProfile{ReceiverProfileAppleTV3, ReceiverProfileUxPlay} {
+	for _, profile := range []ReceiverProfile{ReceiverProfileAppleTV3, receiverProfileAppleTV3HAP, ReceiverProfileUxPlay} {
 		t.Run(string(profile), func(t *testing.T) {
 			server, client, ctx := newReceiverServerTestPair(t, ReceiverConfig{Profile: profile})
 			if err := client.Pair(ctx, ""); err != nil {
 				t.Fatalf("pair: %v", err)
+			}
+			if wantEncrypted := profile == receiverProfileAppleTV3HAP; client.encrypted != wantEncrypted {
+				t.Fatalf("encrypted control = %t, want %t", client.encrypted, wantEncrypted)
+			}
+			if profile == receiverProfileAppleTV3HAP && client.PairKeys.MixFairPlayKey {
+				t.Fatal("legacy HAP pair-verify without X-Apple-PD selected the mixed FairPlay key")
 			}
 			if err := client.FairPlaySetup(ctx); err != nil {
 				t.Fatalf("FairPlay setup: %v", err)

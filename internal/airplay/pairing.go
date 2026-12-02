@@ -855,7 +855,9 @@ func (c *AirPlayClient) hapPairVerify(ctx context.Context) error {
 		{Tag: tlvEncryptedData, Value: encrypted},
 	})
 	dbg("[PAIR-VERIFY] V3: sending encrypted proof")
-	v4Bytes, err := c.httpRequest("POST", "/pair-verify", "application/octet-stream", v3, c.pairVerifyHeaders())
+	v3Headers := c.pairVerifyHeaders()
+	requestedKeyMixing := v3Headers["X-Apple-PD"] == "1"
+	v4Bytes, err := c.httpRequest("POST", "/pair-verify", "application/octet-stream", v3, v3Headers)
 	if err != nil {
 		return fmt.Errorf("V3: %w", err)
 	}
@@ -897,9 +899,14 @@ func (c *AirPlayClient) hapPairVerify(ctx context.Context) error {
 	c.encWriteNonce = 0
 	c.encReadNonce = 0
 	c.encrypted = true
-	c.PairKeys.MixFairPlayKey = true
+	// A receiver without CoreUtils pairing (legacy HKP type 3 over HAP, such as
+	// an Apple TV 3) keeps the original FairPlay key unless the exchange sent
+	// X-Apple-PD: 1 to request mixing. CoreUtils receivers, and sessions whose
+	// capabilities are unknown, keep the mixed key this port has always used.
+	// Port of omarroth/doubletake 85a56d7.
+	c.PairKeys.MixFairPlayKey = requestedKeyMixing || c.info == nil || c.info.supportsCoreUtilsPairing()
 	c.pairingProtocol = pairingProtocolHAP
-	dbg("[PAIR-VERIFY] encryption ENABLED (HAP framing, nonces at 0)")
+	dbg("[PAIR-VERIFY] encryption ENABLED (HAP framing, nonces at 0, FairPlay key mixing=%t)", c.PairKeys.MixFairPlayKey)
 
 	return nil
 }
