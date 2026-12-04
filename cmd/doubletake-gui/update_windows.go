@@ -148,15 +148,13 @@ func downloadUpdate(ctx context.Context, release *update.Release) (*stagedUpdate
 func finishUpdate(s *stagedUpdate) {
 	layout, err := install.DefaultLayout()
 	if err != nil {
-		showMessage(windows.MB_OK|windows.MB_ICONERROR, tr("The update could not be installed: ", "Das Update konnte nicht installiert werden: ")+err.Error())
+		updateFailedDialog(err).show()
 		return
 	}
 	target := layout.Target()
 	applied, err := install.ApplyUpdate(s.files, s.version, version)
 	if err != nil {
-		showMessage(windows.MB_OK|windows.MB_ICONWARNING, tr(
-			fmt.Sprintf("DoubleTake %s could not be installed:\n\n%v\n\nDoubleTake stays on version %s.", s.version, err, version),
-			fmt.Sprintf("DoubleTake %s konnte nicht installiert werden:\n\n%v\n\nDoubleTake bleibt auf Version %s.", s.version, err, version)))
+		updateNotAppliedDialog(s.version, err).show()
 		startDetached(target)
 		return
 	}
@@ -193,9 +191,9 @@ func finishUpdate(s *stagedUpdate) {
 func rollBackUpdate(applied *install.Applied, target, failedVersion string, cause error) {
 	_ = update.RecordFailed(failedVersion)
 	if err := applied.Rollback(); err != nil {
-		showMessage(windows.MB_OK|windows.MB_ICONERROR, tr(
-			fmt.Sprintf("DoubleTake %s did not start (%v), and the previous version could not be restored:\n\n%v\n\nPlease download DoubleTake again from %s.", failedVersion, cause, err, update.PageURLPrefix+"latest"),
-			fmt.Sprintf("DoubleTake %s ist nicht gestartet (%v), und die vorherige Version konnte nicht wiederhergestellt werden:\n\n%v\n\nBitte lade DoubleTake erneut von %s herunter.", failedVersion, cause, err, update.PageURLPrefix+"latest")))
+		if rollbackFailedDialog(failedVersion, cause, err).show() == answerOpenPage {
+			_ = openReleasePage(update.PageURLPrefix + "latest")
+		}
 		return
 	}
 	startDetached(target, update.FailedFlag+failedVersion)
@@ -205,10 +203,68 @@ func startDetached(target string, args ...string) {
 	cmd := exec.Command(target, args...)
 	cmd.Dir = filepath.Dir(target)
 	if err := cmd.Start(); err != nil {
-		showMessage(windows.MB_OK|windows.MB_ICONERROR, tr("DoubleTake could not be restarted: ", "DoubleTake konnte nicht neu gestartet werden: ")+err.Error())
+		restartFailedDialog(err).show()
 		return
 	}
 	_ = cmd.Process.Release()
+}
+
+func updateFailedDialog(err error) dialog {
+	return dialog{
+		stage: stageUpdate(), tone: toneDanger,
+		title: tr("The update couldn't be installed", "Das Update konnte nicht installiert werden"),
+		body: []string{fmt.Sprintf(tr(
+			"Nothing was changed. Open DoubleTake again to keep using version %s.",
+			"Es wurde nichts geändert. Öffne DoubleTake erneut, um Version %s weiter zu verwenden."), version)},
+		details: err.Error(),
+		buttons: []dialogButton{{tr("Close", "Schließen"), answerOK, buttonPrimary}},
+		focus:   answerOK,
+	}
+}
+
+func updateNotAppliedDialog(newVersion string, err error) dialog {
+	return dialog{
+		stage: stageUpdate(), tone: toneWarning,
+		title: fmt.Sprintf(tr("DoubleTake %s couldn't be installed", "DoubleTake %s konnte nicht installiert werden"), newVersion),
+		body: []string{fmt.Sprintf(tr(
+			"DoubleTake stays on version %s and opens again.",
+			"DoubleTake bleibt auf Version %s und öffnet sich wieder."), version)},
+		details: err.Error(),
+		buttons: []dialogButton{{fmt.Sprintf(tr("Open DoubleTake %s", "DoubleTake %s öffnen"), version), answerOK, buttonPrimary}},
+		focus:   answerOK,
+	}
+}
+
+func rollbackFailedDialog(failedVersion string, cause, err error) dialog {
+	return dialog{
+		stage: stageUpdate(), tone: toneDanger,
+		title: fmt.Sprintf(tr("DoubleTake %s didn't start", "DoubleTake %s ist nicht gestartet"), failedVersion),
+		body: []string{tr(
+			"The previous version couldn't be restored either.",
+			"Die vorherige Version konnte auch nicht wiederhergestellt werden.")},
+		note: tr(
+			"Please download DoubleTake again from its GitHub release page.",
+			"Bitte lade DoubleTake erneut von seiner GitHub-Releaseseite herunter."),
+		details: "Start: " + cause.Error() + "\n" + tr("Restore: ", "Wiederherstellen: ") + err.Error(),
+		buttons: []dialogButton{
+			{tr("Close", "Schließen"), answerDismiss, buttonSecondary},
+			{tr("Open download page", "Downloadseite öffnen"), answerOpenPage, buttonPrimary},
+		},
+		focus: answerOpenPage,
+	}
+}
+
+func restartFailedDialog(err error) dialog {
+	return dialog{
+		stage: stageUpdate(), tone: toneDanger,
+		title: tr("DoubleTake couldn't restart", "DoubleTake konnte nicht neu starten"),
+		body: []string{tr(
+			"Open it again from the Start menu.",
+			"Öffne es erneut über das Startmenü.")},
+		details: err.Error(),
+		buttons: []dialogButton{{tr("Close", "Schließen"), answerOK, buttonPrimary}},
+		focus:   answerOK,
+	}
 }
 
 // openReleasePage opens a release page of DoubleTake's own repository in

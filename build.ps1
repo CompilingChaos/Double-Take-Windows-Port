@@ -2,6 +2,9 @@ param(
     [switch]$Release,
     [switch]$Test,
     [switch]$Clean,
+    [switch]$PreviewDialogs,
+    [ValidateSet("", "en", "de")]
+    [string]$Lang = "",
     [string]$Version = ""
 )
 
@@ -12,6 +15,20 @@ if ($Clean) {
         Remove-Item -LiteralPath "bin" -Recurse -Force
     }
     go clean -testcache
+    return
+}
+
+if ($PreviewDialogs) {
+    # Shows every install, uninstall and update message box with made-up
+    # details. Nothing is installed, removed or changed.
+    $savedPreview, $savedLang = $env:DOUBLETAKE_PREVIEW_DIALOGS, $env:DOUBLETAKE_LANG
+    $env:DOUBLETAKE_PREVIEW_DIALOGS = "1"
+    if ($Lang) { $env:DOUBLETAKE_LANG = $Lang }
+    try {
+        go test -run '^TestPreviewDialogs$' -count=1 -timeout 0 -v ./cmd/doubletake-gui
+    } finally {
+        $env:DOUBLETAKE_PREVIEW_DIALOGS, $env:DOUBLETAKE_LANG = $savedPreview, $savedLang
+    }
     return
 }
 
