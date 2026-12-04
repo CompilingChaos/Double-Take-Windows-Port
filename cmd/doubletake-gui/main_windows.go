@@ -15,8 +15,7 @@ import (
 
 func main() {
 	if len(os.Args) == 2 && os.Args[1] == update.PrintVersionFlag {
-		// The updater checks a download with this before installing it.
-		fmt.Print(version)
+		printVersion()
 		return
 	}
 	if handleInstall() {
@@ -38,6 +37,29 @@ func main() {
 
 // run shows the window until it closes. It returns an update to install,
 // after everything it started has shut down.
+// printVersion answers --print-version. doubletake.exe is a windowed
+// program, so Windows gives it no console: its output only arrives when
+// the caller redirects it, as the updater does. Started straight from a
+// terminal, it attaches to that terminal's console instead, and with no
+// terminal at all it shows the version in a message box.
+func printVersion() {
+	if out, err := windows.GetStdHandle(windows.STD_OUTPUT_HANDLE); err == nil && out != 0 && out != windows.InvalidHandle {
+		if kind, _ := windows.GetFileType(out); kind == windows.FILE_TYPE_PIPE || kind == windows.FILE_TYPE_DISK {
+			fmt.Println(version)
+			return
+		}
+	}
+	const attachParentProcess = ^uintptr(0)
+	if ok, _, _ := windows.NewLazySystemDLL("kernel32.dll").NewProc("AttachConsole").Call(attachParentProcess); ok != 0 {
+		if console, err := os.OpenFile("CONOUT$", os.O_WRONLY, 0); err == nil {
+			fmt.Fprintln(console, version)
+			console.Close()
+			return
+		}
+	}
+	showMessage(windows.MB_OK|windows.MB_ICONINFORMATION, "DoubleTake "+version)
+}
+
 func run() (*stagedUpdate, error) {
 	airplay.RestoreInterruptedSpeakerMute()
 	b, err := newBackend("127.0.0.1:0")
