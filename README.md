@@ -66,8 +66,34 @@ Open `doubletake.exe`. It installs itself the first time:
 - It does not start with Windows and needs no administrator rights.
 
 Opening any `doubletake.exe` later starts the installed copy when it is the
-identical build. A different build installs over it. To run a build where it is
-without installing, start it with `--portable` or set `DOUBLETAKE_PORTABLE=1`.
+identical build. When a different version is installed, DoubleTake shows both
+version numbers (and warns when the copy you opened is older) and asks whether
+to install this copy permanently in its place or run it once without installing
+(portable). The installed copy must be closed before it can be replaced. To run
+a build where it is without being asked, start it with `--portable` or set
+`DOUBLETAKE_PORTABLE=1`.
+
+### Updates
+
+The installed app checks this repository's latest GitHub release shortly after
+it starts and every six hours after that. When a newer version is out, an
+**Update to …** button appears in the top bar. DoubleTake updates only when you
+click it and confirm. It then:
+
+- downloads `doubletake.exe` (and `doubletake-cli.exe` if that is installed)
+  from GitHub over HTTPS, and keeps the files only if their size and SHA-256
+  checksum match the release;
+- checks that the download is a Windows program for this computer and reports
+  the release's version number;
+- closes, which stops active streams, moves the new files into place, and keeps
+  the old ones;
+- starts the new version and waits for its window to open. If it does not open
+  within 90 seconds, DoubleTake puts the old files back, restarts the previous
+  version, says so, and does not offer that version again.
+
+A portable copy does not update itself; its button opens the release page.
+Development builds never check for updates. The releases are not code signed,
+so an update is trusted as much as this GitHub repository.
 Uninstalling removes the installed files and shortcuts and keeps your saved
 pairings in `%APPDATA%\doubletake`.
 
@@ -102,7 +128,10 @@ their IPv6 addresses). On Windows 11 it also turns on DNS over HTTPS for them,
 with plaintext fallback off, so lookups are encrypted. This is experimental:
 DoubleTake shows a warning before every change, and Windows asks for
 administrator permission. The change stays on after DoubleTake closes. Press
-the button again to restore the previous DNS servers.
+the button again to restore the previous DNS servers. If a network adapter
+connected later (or one changed in Windows Settings) is not on Cloudflare, the
+button reads **Cloudflare DNS partly on**; pressing it restores everything
+DoubleTake changed.
 
 It changes only this computer, not your router or other devices, and AirPlay
 mirroring works the same either way. On some networks, such as hotel or
@@ -112,7 +141,10 @@ Turn it off there.
 The administrator step runs fixed PowerShell scripts from the Windows system
 folder, without the user's profile or module paths. The previous settings are
 saved under `HKLM\SOFTWARE\DoubleTake\CloudflareDNS`, which only
-administrators can write, and are deleted when they are restored.
+administrators can write, and are deleted when they are restored. Restoring
+changes only the adapters DoubleTake switched, including ones that are
+unplugged at the time, and leaves alone any adapter whose DNS servers were
+changed by someone else in the meantime.
 
 ## Command-line options
 

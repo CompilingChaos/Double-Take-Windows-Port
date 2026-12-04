@@ -20,13 +20,47 @@ type State int
 const (
 	// StateUnknown means the configuration has not been read yet.
 	StateUnknown State = iota
-	// StateOff means at least one connected adapter does not use Cloudflare.
+	// StateOff means DoubleTake has not changed any DNS settings. Adapters
+	// may still use Cloudflare on their own, for example from the router.
 	StateOff
-	// StateOn means every connected adapter uses Cloudflare.
+	// StateOn means DoubleTake switched this computer to Cloudflare and
+	// every connected adapter uses it.
 	StateOn
 	// StateUnavailable means the setting cannot be read or changed here.
 	StateUnavailable
+	// StatePartial means DoubleTake switched DNS and has settings to
+	// restore, but a connected adapter does not use Cloudflare: a network
+	// adapter added since, or a change made in Windows Settings.
+	StatePartial
 )
+
+// Changed reports whether DoubleTake has DNS settings to restore.
+func (s State) Changed() bool { return s == StateOn || s == StatePartial }
+
+// adapter is one connected network adapter and its resolvers, in order.
+type adapter struct {
+	Index   int
+	Alias   string
+	Current []string
+}
+
+// stateOf combines the connected adapters with whether DoubleTake holds a
+// backup. Only DoubleTake's own change counts as on: an adapter that gets
+// 1.1.1.1 from its router is not something DoubleTake can switch off.
+func stateOf(adapters []adapter, changed bool) (State, error) {
+	if !changed {
+		if len(adapters) == 0 {
+			return StateUnavailable, ErrNoAdapter
+		}
+		return StateOff, nil
+	}
+	for _, a := range adapters {
+		if !usesCloudflare(a.Current) {
+			return StatePartial, nil
+		}
+	}
+	return StateOn, nil
+}
 
 // Cloudflare's public resolvers, primary first.
 var (

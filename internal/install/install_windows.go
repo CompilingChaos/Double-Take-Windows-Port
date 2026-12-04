@@ -5,9 +5,11 @@
 // Opening any doubletake.exe checks the per-user install folder
 // (%LOCALAPPDATA%\Programs\DoubleTake). If that folder already holds a
 // byte-for-byte identical doubletake.exe, the installed copy is started.
-// Otherwise this copy installs itself there, adds Start menu and desktop
-// shortcuts and an entry under Settings > Apps, and starts the installed
-// copy. Nothing is added to startup, and no administrator rights are needed.
+// If nothing is installed yet, this copy installs itself there, adds Start
+// menu and desktop shortcuts and an entry under Settings > Apps, and starts
+// the installed copy. If a different version is installed, the user chooses
+// between replacing it and running this copy portable. Nothing is added to
+// startup, and no administrator rights are needed.
 package install
 
 import (
@@ -37,7 +39,37 @@ const (
 	UninstallFlag = "--uninstall"
 	// PortableFlag runs doubletake.exe where it is, without installing.
 	PortableFlag = "--portable"
+	// previousSuffix marks a file an update replaced. It stays until the
+	// new version has started, so a failed update can be rolled back.
+	previousSuffix = ".previous"
+	// updateDirName is the folder inside the install folder that downloads
+	// go to, on the same drive so they can be moved into place.
+	updateDirName = "update"
 )
+
+// Choice is the user's answer when another version is already installed.
+type Choice int
+
+const (
+	// ChoiceInstall replaces the installed version with this copy.
+	ChoiceInstall Choice = iota
+	// ChoicePortable runs this copy where it is and leaves the installed
+	// version alone.
+	ChoicePortable
+	// ChoiceQuit does neither.
+	ChoiceQuit
+)
+
+// Conflict describes a different version found in the install folder.
+type Conflict struct {
+	// InstalledVersion is the version Settings > Apps lists, or "" when
+	// unknown.
+	InstalledVersion string
+	// ThisVersion is the version of the copy that was opened.
+	ThisVersion string
+	// Target is the installed doubletake.exe.
+	Target string
+}
 
 // companions are release files installed with doubletake.exe when they sit
 // next to it.
@@ -81,11 +113,14 @@ func Portable(args []string) bool {
 }
 
 // Ensure installs this doubletake.exe unless the identical file is already
-// installed, then starts the installed copy with args. It returns true when
-// the installed copy was started and this process should exit, and false
-// when this process is the installed copy (or runs portable) and should
-// carry on as the app.
-func Ensure(version string, args []string) (bool, error) {
+// installed, then starts the installed copy with args. When a different
+// doubletake.exe is installed, ask decides whether to replace it. Ensure
+// returns true when this process should exit (the installed copy was
+// started, or the user chose to quit), and false when this process is the
+// installed copy (or runs portable) and should carry on as the app.
+// keepPrevious keeps the files an update replaced, while that update is
+// still being checked.
+func Ensure(version string, args []string, keepPrevious bool, ask func(Conflict) Choice) (bool, error) {
 	if Portable(args) {
 		return false, nil
 	}
@@ -113,28 +148,233 @@ func Ensure(version string, args []string) (bool, error) {
 		}
 		return cmd.Process.Release()
 	}
-	return ensure(self, version, layout, register, start)
+	return ensure(self, version, layout, installer{register: register, start: start, ask: ask, installedVersion: InstalledVersion, keepPrevious: keepPrevious})
 }
 
-func ensure(self, version string, l Layout, register func(Layout, string) error, start func(string) error) (bool, error) {
+// installer holds what ensure needs from the system, so tests can replace it.
+type installer struct {
+	register         func(Layout, string) error
+	start            func(string) error
+	ask              func(Conflict) Choice
+	installedVersion func() string
+	keepPrevious     bool
+}
+
+func ensure(self, version string, l Layout, in installer) (bool, error) {
 	target := l.Target()
 	if samePath(self, target) {
-		cleanupReplaced(l.Dir)
+		cleanupReplaced(l.Dir, in.keepPrevious)
 		return false, nil
 	}
 	if same, err := sameContent(self, target); err == nil && same {
-		return true, start(target)
+		return true, in.start(target)
 	}
+	if _, err := os.Stat(target); err == nil {
+		choice := ChoiceInstall
+		if in.ask != nil {
+			choice = in.ask(Conflict{InstalledVersion: in.installedVersion(), ThisVersion: version, Target: target})
+		}
+		switch choice {
+		case ChoicePortable:
+			return false, nil
+		case ChoiceQuit:
+			return true, nil
+		}
+	}
+	return true, install(self, version, l, in)
+}
+
+func install(self, version string, l Layout, in installer) error {
 	if err := installFiles(self, l); err != nil {
-		return false, err
+		return err
 	}
 	if err := createShortcuts(l); err != nil {
-		return false, err
+		return err
+	}
+	if err := in.register(l, version); err != nil {
+		return err
+	}
+	return in.start(l.Target())
+}
+
+// InstalledVersion is the version Settings > Apps lists for DoubleTake, or
+// "" when it is not registered.
+func InstalledVersion() string {
+	key, err := registry.OpenKey(registry.CURRENT_USER, uninstallKey, registry.QUERY_VALUE)
+	if err != nil {
+		return ""
+	}
+	defer key.Close()
+	value, _, err := key.GetStringValue("DisplayVersion")
+	if err != nil {
+		return ""
+	}
+	return value
+}
+
+// IsInstalledCopy reports whether this process runs from the install
+// folder, so it may update itself there.
+func IsInstalledCopy() bool {
+	self, err := os.Executable()
+	if err != nil {
+		return false
+	}
+	if resolved, err := filepath.EvalSymlinks(self); err == nil {
+		self = resolved
+	}
+	l, err := DefaultLayout()
+	if err != nil {
+		return false
+	}
+	return samePath(self, l.Target())
+}
+
+// IsRunning reports whether a program file is open as a running program.
+// Windows refuses write access to the file of a running program.
+func IsRunning(path string) bool {
+	name, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return false
+	}
+	handle, err := windows.CreateFile(name, windows.GENERIC_WRITE,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING, 0, 0)
+	if err != nil {
+		return errors.Is(err, windows.ERROR_SHARING_VIOLATION) || errors.Is(err, windows.ERROR_USER_MAPPED_FILE)
+	}
+	windows.CloseHandle(handle)
+	return false
+}
+
+// UpdateDir returns an empty folder for downloads, inside the install
+// folder so that downloaded files can be moved into place.
+func UpdateDir() (string, error) {
+	l, err := DefaultLayout()
+	if err != nil {
+		return "", err
+	}
+	dir := filepath.Join(l.Dir, updateDirName)
+	if err := os.RemoveAll(dir); err != nil {
+		return "", fmt.Errorf("clear the update folder: %w", err)
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", fmt.Errorf("create the update folder: %w", err)
+	}
+	return dir, nil
+}
+
+// Applied is an update moved into the install folder that can still be
+// rolled back.
+type Applied struct {
+	layout     Layout
+	register   func(Layout, string) error
+	oldVersion string
+	steps      []updateStep
+}
+
+type updateStep struct {
+	name    string
+	hadFile bool
+}
+
+// ApplyUpdate moves downloaded files (name in the install folder to the
+// downloaded path) into the install folder and records version in
+// Settings > Apps. The files they replace stay as *.previous, so Rollback
+// can restore currentVersion if the new version does not start. Only
+// doubletake.exe and its companion files can be updated.
+func ApplyUpdate(files map[string]string, version, currentVersion string) (*Applied, error) {
+	l, err := DefaultLayout()
+	if err != nil {
+		return nil, err
+	}
+	release, err := lockInstaller()
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	return applyUpdate(l, files, version, currentVersion, register)
+}
+
+func applyUpdate(l Layout, files map[string]string, version, currentVersion string, register func(Layout, string) error) (*Applied, error) {
+	if _, ok := files[exeName]; !ok {
+		return nil, errors.New("the update has no " + exeName)
+	}
+	names := []string{exeName}
+	for name := range files {
+		if name == exeName {
+			continue
+		}
+		known := false
+		for _, companion := range companions {
+			known = known || strings.EqualFold(name, companion)
+		}
+		if !known {
+			return nil, fmt.Errorf("the update contains an unexpected file %q", name)
+		}
+		names = append(names, name)
+	}
+	a := &Applied{layout: l, register: register, oldVersion: currentVersion}
+	fail := func(err error) (*Applied, error) {
+		if rollbackErr := a.restoreFiles(); rollbackErr != nil {
+			return nil, fmt.Errorf("%w; restoring the previous files also failed: %v", err, rollbackErr)
+		}
+		return nil, err
+	}
+	for _, name := range names {
+		destination := filepath.Join(l.Dir, name)
+		previous := destination + previousSuffix
+		if err := removeOrMoveAside(previous); err != nil {
+			return fail(fmt.Errorf("remove the old backup of %s: %w", name, err))
+		}
+		_, statErr := os.Stat(destination)
+		step := updateStep{name: name, hadFile: statErr == nil}
+		if step.hadFile {
+			if err := os.Rename(destination, previous); err != nil {
+				return fail(fmt.Errorf("back up %s: %w", name, err))
+			}
+		}
+		a.steps = append(a.steps, step)
+		if err := os.Rename(files[name], destination); err != nil {
+			return fail(fmt.Errorf("install %s: %w", name, err))
+		}
 	}
 	if err := register(l, version); err != nil {
-		return false, err
+		return fail(err)
 	}
-	return true, start(target)
+	return a, nil
+}
+
+// Rollback puts back the files the update replaced and the previous
+// version in Settings > Apps. The new program must have exited.
+func (a *Applied) Rollback() error {
+	err := a.restoreFiles()
+	if a.oldVersion != "" {
+		if registerErr := a.register(a.layout, a.oldVersion); err == nil {
+			err = registerErr
+		}
+	}
+	return err
+}
+
+func (a *Applied) restoreFiles() error {
+	var problems []string
+	for i := len(a.steps) - 1; i >= 0; i-- {
+		step := a.steps[i]
+		destination := filepath.Join(a.layout.Dir, step.name)
+		if err := removeOrMoveAside(destination); err != nil {
+			problems = append(problems, err.Error())
+			continue
+		}
+		if step.hadFile {
+			if err := os.Rename(destination+previousSuffix, destination); err != nil {
+				problems = append(problems, err.Error())
+			}
+		}
+	}
+	a.steps = nil
+	if len(problems) > 0 {
+		return errors.New(strings.Join(problems, "; "))
+	}
+	return nil
 }
 
 // samePath compares two paths the way Windows does: without case and with
@@ -272,11 +512,19 @@ func copyFile(source, destination string) error {
 	return out.Close()
 }
 
-// cleanupReplaced deletes copies moved aside by replaceFile.
-func cleanupReplaced(dir string) {
+// cleanupReplaced deletes copies moved aside by replaceFile, and, unless an
+// update is still being checked, the files an update replaced and its
+// download folder.
+func cleanupReplaced(dir string, keepPrevious bool) {
 	for _, name := range append([]string{exeName}, companions...) {
 		_ = os.Remove(filepath.Join(dir, name+".old"))
 		_ = os.Remove(filepath.Join(dir, name+".new"))
+		if !keepPrevious {
+			_ = os.Remove(filepath.Join(dir, name+previousSuffix))
+		}
+	}
+	if !keepPrevious {
+		_ = os.RemoveAll(filepath.Join(dir, updateDirName))
 	}
 }
 
@@ -348,11 +596,14 @@ func uninstall(l Layout, unregister bool) error {
 		}
 	}
 	for _, name := range append([]string{exeName}, companions...) {
-		for _, path := range []string{filepath.Join(l.Dir, name), filepath.Join(l.Dir, name+".old"), filepath.Join(l.Dir, name+".new")} {
+		for _, path := range []string{filepath.Join(l.Dir, name), filepath.Join(l.Dir, name+".old"), filepath.Join(l.Dir, name+".new"), filepath.Join(l.Dir, name+previousSuffix)} {
 			if err := removeOrMoveAside(path); err != nil {
 				problems = append(problems, err.Error())
 			}
 		}
+	}
+	if err := os.RemoveAll(filepath.Join(l.Dir, updateDirName)); err != nil {
+		problems = append(problems, err.Error())
 	}
 	if err := os.Remove(l.Dir); err != nil && !errors.Is(err, os.ErrNotExist) {
 		if entries, readErr := os.ReadDir(l.Dir); readErr != nil || len(entries) == 0 {

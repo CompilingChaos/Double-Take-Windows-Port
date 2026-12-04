@@ -6,19 +6,17 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
-	"syscall"
 	"time"
 	"unicode/utf16"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
 )
 
 // Security model
@@ -30,32 +28,48 @@ import (
 // them, so there is nothing to inject into the elevated process:
 //
 //   - The scripts are constants, passed with -EncodedCommand.
-//   - -NoProfile skips profile scripts, and the first statement points
-//     PSModulePath at the system module folder only, so a module planted in a
-//     user-writable folder cannot shadow the DnsClient or NetTCPIP cmdlets.
+//   - -NoProfile skips profile scripts, and the first statements point
+//     PSModulePath at the system module folder only, before any cmdlet runs,
+//     so a module planted in a user-writable folder cannot shadow a cmdlet.
+//     The path is built with a .NET call: even Join-Path is a cmdlet that
+//     would be loaded from the user's module folders.
 //   - The previous settings are saved by the elevated script itself under
 //     HKLM\SOFTWARE\DoubleTake\CloudflareDNS, which only administrators can
 //     write. Restoring reads them back from there and accepts only values
 //     that parse as IP addresses.
 //   - Cloudflare is used over DNS over HTTPS where Windows supports it, with
 //     plaintext fallback switched off, so lookups are encrypted.
+//
+// Reading the state needs no PowerShell: the adapters come from
+// GetAdaptersAddresses, and whether DoubleTake changed anything comes from
+// the backup key.
+
+// backupKey is where the elevated scripts keep what they changed, relative
+// to HKEY_LOCAL_MACHINE. It exists exactly while DoubleTake has DNS
+// settings to restore.
+const backupKey = `SOFTWARE\DoubleTake\CloudflareDNS`
+
+// errorKey holds LastDNSError, the message of the last elevated script that
+// failed, so the user sees why rather than an exit code.
+const errorKey = `SOFTWARE\DoubleTake`
 
 // scriptPrelude runs first in every script DoubleTake hands to PowerShell.
+// It must not call any cmdlet before PSModulePath is reset.
 const scriptPrelude = `
 $ErrorActionPreference = 'Stop'
-$env:PSModulePath = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\Modules'
+$env:PSModulePath = [IO.Path]::Combine([Environment]::SystemDirectory, 'WindowsPowerShell\v1.0\Modules')
 $cloudflare = @('1.1.1.1', '1.0.0.1', '2606:4700:4700::1111', '2606:4700:4700::1001')
 $dohTemplate = 'https://cloudflare-dns.com/dns-query'
 $root = 'HKLM:\SOFTWARE\DoubleTake\CloudflareDNS'
+$errorRoot = 'HKLM:\SOFTWARE\DoubleTake'
+function New-KeyIfMissing([string] $path) {
+    # New-Item -Force on an existing registry key deletes everything in it.
+    if (-not (Test-Path -LiteralPath $path)) { New-Item -Path $path -Force | Out-Null }
+}
 function Get-ConnectedAdapters {
     @(Get-NetIPConfiguration | Where-Object {
         ($_.IPv4DefaultGateway -or $_.IPv6DefaultGateway) -and $_.NetAdapter.Status -eq 'Up'
     })
-}
-function Get-Servers([int] $index) {
-    $v4 = @((Get-DnsClientServerAddress -InterfaceIndex $index -AddressFamily IPv4 -ErrorAction SilentlyContinue).ServerAddresses)
-    $v6 = @((Get-DnsClientServerAddress -InterfaceIndex $index -AddressFamily IPv6 -ErrorAction SilentlyContinue).ServerAddresses)
-    @($v4 + $v6 | Where-Object { $_ })
 }
 function Get-StaticServers([string] $guid, [string] $stack) {
     $path = "HKLM:\SYSTEM\CurrentControlSet\Services\$stack\Parameters\Interfaces\$guid"
@@ -67,33 +81,47 @@ function Test-UsesCloudflare([int] $index) {
 }
 `
 
-// statusScript lists the connected adapters and their resolvers. It needs no
-// administrator rights.
-const statusScript = scriptPrelude + `
-[Console]::OutputEncoding = [Text.Encoding]::UTF8
-$result = @(Get-ConnectedAdapters | ForEach-Object {
-    [pscustomobject]@{ Index = $_.InterfaceIndex; Alias = $_.InterfaceAlias; Current = @(Get-Servers $_.InterfaceIndex) }
-})
-ConvertTo-Json -InputObject $result -Compress -Depth 4
+// scriptStart and scriptEnd wrap every elevated script: a failure stores its
+// message under errorKey and exits 1.
+const (
+	scriptStart = `
+try {
+if (Test-Path -LiteralPath $errorRoot) { Remove-ItemProperty -LiteralPath $errorRoot -Name LastDNSError -ErrorAction SilentlyContinue }
 `
+	scriptEnd = `
+exit 0
+} catch {
+    $message = "$($_.Exception.Message) (script line $($_.InvocationInfo.ScriptLineNumber))"
+    try {
+        New-KeyIfMissing $errorRoot
+        New-ItemProperty -LiteralPath $errorRoot -Name LastDNSError -PropertyType String -Value $message -Force | Out-Null
+    } catch { }
+    exit 1
+}
+`
+)
 
-// enableScript runs elevated. It saves each adapter's own settings once, so
-// switching on twice never overwrites the original backup with Cloudflare.
-const enableScript = scriptPrelude + `
+// elevatedScript is the complete text PowerShell runs for one action.
+func elevatedScript(body string) string {
+	return scriptPrelude + scriptStart + body + scriptEnd
+}
+
+// enableScript runs elevated. Each adapter it switches gets a fresh backup
+// of its own settings first; adapters already on Cloudflare are left alone,
+// so switching on twice never overwrites a backup with Cloudflare.
+const enableScript = `
 $adapters = Get-ConnectedAdapters
 if ($adapters.Count -eq 0) { exit 3 }
-New-Item -Path "$root\Adapters" -Force | Out-Null
-New-Item -Path "$root\DoH" -Force | Out-Null
+New-KeyIfMissing "$root\Adapters"
+New-KeyIfMissing "$root\DoH"
 foreach ($adapter in $adapters) {
     $index = $adapter.InterfaceIndex
     if (Test-UsesCloudflare $index) { continue }
     $guid = [string] $adapter.NetAdapter.InterfaceGuid
     $saved = "$root\Adapters\$guid"
-    if (-not (Test-Path -LiteralPath $saved)) {
-        New-Item -Path $saved -Force | Out-Null
-        New-ItemProperty -LiteralPath $saved -Name StaticV4 -PropertyType String -Value (Get-StaticServers $guid 'Tcpip') -Force | Out-Null
-        New-ItemProperty -LiteralPath $saved -Name StaticV6 -PropertyType String -Value (Get-StaticServers $guid 'Tcpip6') -Force | Out-Null
-    }
+    New-KeyIfMissing $saved
+    New-ItemProperty -LiteralPath $saved -Name StaticV4 -PropertyType String -Value (Get-StaticServers $guid 'Tcpip') -Force | Out-Null
+    New-ItemProperty -LiteralPath $saved -Name StaticV6 -PropertyType String -Value (Get-StaticServers $guid 'Tcpip6') -Force | Out-Null
     Set-DnsClientServerAddress -InterfaceIndex $index -ServerAddresses $cloudflare
 }
 if (Get-Command Set-DnsClientDohServerAddress -ErrorAction SilentlyContinue) {
@@ -118,24 +146,56 @@ if (Get-Command Set-DnsClientDohServerAddress -ErrorAction SilentlyContinue) {
 Clear-DnsClientCache
 `
 
-// disableScript runs elevated. Adapters still on Cloudflare go back to their
-// saved servers, or to automatic DNS when they had none.
-const disableScript = scriptPrelude + `
+// disableScript runs elevated. It walks the saved backups, not the present
+// adapters, so it only touches adapters DoubleTake switched, and it also
+// restores adapters that are unplugged or disabled right now. An adapter
+// whose servers no longer include Cloudflare was changed by someone else
+// since, and keeps that setting. Each backup is deleted once restored, so a
+// failure leaves the rest for the next try.
+const disableScript = `
 function Get-ValidServers([string] $value) {
-    @($value -split '[,; ]+' | Where-Object { $_ -and $cloudflare -notcontains $_ } | ForEach-Object {
+    @($value -split '[,; ]+' | Where-Object { $_ } | ForEach-Object {
         $ip = $null
         if ([System.Net.IPAddress]::TryParse($_, [ref] $ip)) { $ip.ToString() }
     })
 }
-foreach ($adapter in @(Get-NetAdapter)) {
-    $index = $adapter.ifIndex
-    $saved = "$root\Adapters\" + [string] $adapter.InterfaceGuid
-    if (@(Get-Servers $index | Where-Object { $cloudflare -contains $_ }).Count -eq 0) { continue }
-    Set-DnsClientServerAddress -InterfaceIndex $index -ResetServerAddresses
-    if (Test-Path -LiteralPath $saved) {
-        $previous = Get-ItemProperty -LiteralPath $saved
-        $servers = @(Get-ValidServers $previous.StaticV4) + @(Get-ValidServers $previous.StaticV6)
-        if ($servers.Count -gt 0) { Set-DnsClientServerAddress -InterfaceIndex $index -ServerAddresses $servers }
+function Test-ListsCloudflare([string] $value) {
+    @($value -split '[,; ]+' | Where-Object { $cloudflare -contains $_ }).Count -gt 0
+}
+function Set-StaticServers([string] $guid, [string] $stack, [string[]] $servers) {
+    $path = "HKLM:\SYSTEM\CurrentControlSet\Services\$stack\Parameters\Interfaces\$guid"
+    if (Test-Path -LiteralPath $path) {
+        Set-ItemProperty -LiteralPath $path -Name NameServer -Type String -Value (@($servers) -join ',')
+    }
+}
+if (Test-Path -LiteralPath "$root\Adapters") {
+    foreach ($entry in @(Get-ChildItem -LiteralPath "$root\Adapters")) {
+        $parsed = [guid]::Empty
+        if ([guid]::TryParse($entry.PSChildName, [ref] $parsed)) {
+            $guid = $parsed.ToString('B')
+            $current = (Get-StaticServers $guid 'Tcpip') + ',' + (Get-StaticServers $guid 'Tcpip6')
+            if (Test-ListsCloudflare $current) {
+                $previous = Get-ItemProperty -LiteralPath $entry.PSPath
+                $v4 = @(Get-ValidServers $previous.StaticV4)
+                $v6 = @(Get-ValidServers $previous.StaticV6)
+                $restored = $false
+                $adapter = @(Get-NetAdapter -IncludeHidden -ErrorAction SilentlyContinue | Where-Object { [string] $_.InterfaceGuid -eq $guid }) | Select-Object -First 1
+                if ($adapter) {
+                    try {
+                        Set-DnsClientServerAddress -InterfaceIndex $adapter.ifIndex -ResetServerAddresses
+                        if (($v4.Count + $v6.Count) -gt 0) { Set-DnsClientServerAddress -InterfaceIndex $adapter.ifIndex -ServerAddresses ($v4 + $v6) }
+                        $restored = $true
+                    } catch { }
+                }
+                if (-not $restored) {
+                    # Not present or disabled: Windows keeps its settings in
+                    # the registry and applies them when it comes back.
+                    Set-StaticServers $guid 'Tcpip' $v4
+                    Set-StaticServers $guid 'Tcpip6' $v6
+                }
+            }
+        }
+        Remove-Item -LiteralPath $entry.PSPath -Recurse -Force
     }
 }
 if ((Test-Path -LiteralPath "$root\DoH") -and (Get-Command Set-DnsClientDohServerAddress -ErrorAction SilentlyContinue)) {
@@ -148,43 +208,42 @@ if ((Test-Path -LiteralPath "$root\DoH") -and (Get-Command Set-DnsClientDohServe
         } elseif (Get-DnsClientDohServerAddress -ServerAddress $server -ErrorAction SilentlyContinue) {
             Remove-DnsClientDohServerAddress -ServerAddress $server | Out-Null
         }
+        Remove-Item -LiteralPath $saved -Recurse -Force
     }
 }
 if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
-$parent = Split-Path -Parent $root
-if ((Test-Path -LiteralPath $parent) -and -not (Get-ChildItem -LiteralPath $parent)) { Remove-Item -LiteralPath $parent -Force }
+if ((Test-Path -LiteralPath $errorRoot) -and -not (Get-ChildItem -LiteralPath $errorRoot)) { Remove-Item -LiteralPath $errorRoot -Force }
 Clear-DnsClientCache
 `
 
 // exitNoAdapter is the elevated scripts' exit code for "no connected adapter".
 const exitNoAdapter = 3
 
-// adapter is one connected network adapter as reported by PowerShell.
-type adapter struct {
-	Index   int      `json:"Index"`
-	Alias   string   `json:"Alias"`
-	Current []string `json:"Current"`
-}
-
-// Status reads whether the connected adapters use Cloudflare.
-func Status(ctx context.Context) (State, error) {
-	adapters, err := readAdapters(ctx)
+// Status reads whether DoubleTake has switched this computer to Cloudflare
+// and whether every connected adapter uses it.
+func Status(context.Context) (State, error) {
+	adapters, err := connectedAdapters()
 	if err != nil {
 		return StateUnavailable, err
 	}
-	return stateOf(adapters)
+	managed, err := hasBackup()
+	if err != nil {
+		return StateUnavailable, err
+	}
+	return stateOf(adapters, managed)
 }
 
-func stateOf(adapters []adapter) (State, error) {
-	if len(adapters) == 0 {
-		return StateUnavailable, ErrNoAdapter
+// hasBackup reports whether DoubleTake saved settings it has yet to restore.
+func hasBackup() (bool, error) {
+	key, err := registry.OpenKey(registry.LOCAL_MACHINE, backupKey, registry.QUERY_VALUE)
+	if errors.Is(err, registry.ErrNotExist) {
+		return false, nil
 	}
-	for _, a := range adapters {
-		if !usesCloudflare(a.Current) {
-			return StateOff, nil
-		}
+	if err != nil {
+		return false, fmt.Errorf("read the saved DNS settings: %w", err)
 	}
-	return StateOn, nil
+	key.Close()
+	return true, nil
 }
 
 // Enable points every connected adapter at Cloudflare and turns on DNS over
@@ -205,16 +264,55 @@ func Disable(ctx context.Context) error {
 	if err := runElevated(ctx, disableScript); err != nil {
 		return err
 	}
-	adapters, err := readAdapters(ctx)
+	managed, err := hasBackup()
 	if err != nil {
 		return err
 	}
-	for _, a := range adapters {
-		if usesCloudflare(a.Current) {
-			return ErrNotApplied
-		}
+	if managed {
+		return ErrNotApplied
 	}
 	return nil
+}
+
+// connectedAdapters lists the adapters that are up and have a default
+// gateway, with the DNS servers Windows uses for each, in order.
+func connectedAdapters() ([]adapter, error) {
+	const flags = windows.GAA_FLAG_INCLUDE_GATEWAYS | windows.GAA_FLAG_SKIP_ANYCAST | windows.GAA_FLAG_SKIP_MULTICAST
+	size := uint32(16 << 10)
+	for range 8 {
+		// uint64 elements keep the buffer aligned for the structures in it.
+		buf := make([]uint64, (size+7)/8)
+		first := (*windows.IpAdapterAddresses)(unsafe.Pointer(&buf[0]))
+		err := windows.GetAdaptersAddresses(windows.AF_UNSPEC, flags, 0, first, &size)
+		if errors.Is(err, windows.ERROR_BUFFER_OVERFLOW) {
+			continue
+		}
+		if errors.Is(err, windows.ERROR_NO_DATA) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, fmt.Errorf("read network adapters: %w", err)
+		}
+		var adapters []adapter
+		for a := first; a != nil; a = a.Next {
+			if a.OperStatus != windows.IfOperStatusUp || a.FirstGatewayAddress == nil {
+				continue
+			}
+			index := a.IfIndex
+			if index == 0 {
+				index = a.Ipv6IfIndex
+			}
+			entry := adapter{Index: int(index), Alias: windows.UTF16PtrToString(a.FriendlyName)}
+			for server := a.FirstDnsServerAddress; server != nil; server = server.Next {
+				if ip := server.Address.IP(); ip != nil {
+					entry.Current = append(entry.Current, ip.String())
+				}
+			}
+			adapters = append(adapters, entry)
+		}
+		return adapters, nil
+	}
+	return nil, errors.New("read network adapters: the adapter list kept growing")
 }
 
 // powershellPath locates PowerShell through the Windows API rather than PATH
@@ -234,32 +332,6 @@ func encodeScript(script string) string {
 		binary.LittleEndian.PutUint16(raw[2*i:], u)
 	}
 	return base64.StdEncoding.EncodeToString(raw)
-}
-
-const utf8BOM = string(rune(0xfeff))
-
-func readAdapters(ctx context.Context) ([]adapter, error) {
-	exe, err := powershellPath()
-	if err != nil {
-		return nil, err
-	}
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, exe, "-NoProfile", "-NonInteractive", "-EncodedCommand", encodeScript(statusScript))
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
-	out, err := cmd.Output()
-	if err != nil {
-		var exit *exec.ExitError
-		if errors.As(err, &exit) && len(exit.Stderr) > 0 {
-			return nil, fmt.Errorf("read DNS settings: %s", strings.TrimSpace(string(exit.Stderr)))
-		}
-		return nil, fmt.Errorf("read DNS settings: %w", err)
-	}
-	var adapters []adapter
-	if err := json.Unmarshal([]byte(strings.TrimSpace(strings.TrimPrefix(string(out), utf8BOM))), &adapters); err != nil {
-		return nil, fmt.Errorf("read DNS settings: %w", err)
-	}
-	return adapters, nil
 }
 
 // shellExecuteInfo mirrors SHELLEXECUTEINFOW.
@@ -296,8 +368,8 @@ func runElevated(ctx context.Context, script string) error {
 	if err != nil {
 		return err
 	}
-	wrapped := "try {\n" + script + "\nexit 0\n} catch { exit 1 }\n"
-	params := "-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand " + encodeScript(wrapped)
+	params := "-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand " + encodeScript(elevatedScript(script))
+	started := time.Now()
 
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
@@ -353,6 +425,31 @@ func runElevated(ctx context.Context, script string) error {
 	case exitNoAdapter:
 		return ErrNoAdapter
 	default:
+		if message := lastScriptError(started); message != "" {
+			return fmt.Errorf("Windows could not change the DNS servers: %s", message)
+		}
 		return fmt.Errorf("Windows could not change the DNS servers (PowerShell exit code %d)", code)
 	}
+}
+
+// lastScriptError returns the message the elevated script stored when it
+// failed, if that run is the one that started at started.
+func lastScriptError(started time.Time) string {
+	key, err := registry.OpenKey(registry.LOCAL_MACHINE, errorKey, registry.QUERY_VALUE)
+	if err != nil {
+		return ""
+	}
+	defer key.Close()
+	if info, err := key.Stat(); err != nil || info.ModTime().Before(started.Add(-2*time.Second)) {
+		return ""
+	}
+	message, _, err := key.GetStringValue("LastDNSError")
+	if err != nil {
+		return ""
+	}
+	message = strings.Join(strings.Fields(message), " ")
+	if runes := []rune(message); len(runes) > 400 {
+		message = string(runes[:400]) + "…"
+	}
+	return message
 }

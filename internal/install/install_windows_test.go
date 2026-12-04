@@ -67,6 +67,21 @@ func shortcutTarget(t *testing.T, path string) string {
 type recorder struct {
 	registered []string
 	started    []string
+	asked      []Conflict
+	choice     Choice
+	installed  string
+}
+
+func (r *recorder) installer() installer {
+	return installer{
+		register: r.register, start: r.start, ask: r.ask,
+		installedVersion: func() string { return r.installed },
+	}
+}
+
+func (r *recorder) ask(c Conflict) Choice {
+	r.asked = append(r.asked, c)
+	return r.choice
 }
 
 func (r *recorder) register(_ Layout, version string) error {
@@ -86,7 +101,7 @@ func TestFirstRunInstallsShortcutsAndStartsTheInstalledCopy(t *testing.T) {
 	writeFile(t, filepath.Join(download, "doubletake-cli.exe"), "cli 1")
 	var r recorder
 
-	handled, err := ensure(self, "1.0.0", l, r.register, r.start)
+	handled, err := ensure(self, "1.0.0", l, r.installer())
 	if err != nil || !handled {
 		t.Fatalf("ensure = %v, %v; want installed and handled", handled, err)
 	}
@@ -117,7 +132,7 @@ func TestSameVersionStartsTheInstalledCopyWithoutReinstalling(t *testing.T) {
 	self := filepath.Join(download, exeName)
 	writeFile(t, self, "version 1")
 	var r recorder
-	if _, err := ensure(self, "1.0.0", l, r.register, r.start); err != nil {
+	if _, err := ensure(self, "1.0.0", l, r.installer()); err != nil {
 		t.Fatal(err)
 	}
 	// A shortcut the user deleted stays deleted when nothing new is installed.
@@ -125,7 +140,7 @@ func TestSameVersionStartsTheInstalledCopyWithoutReinstalling(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	handled, err := ensure(self, "1.0.0", l, r.register, r.start)
+	handled, err := ensure(self, "1.0.0", l, r.installer())
 	if err != nil || !handled {
 		t.Fatalf("ensure = %v, %v", handled, err)
 	}
@@ -145,13 +160,13 @@ func TestDifferentBuildReplacesTheInstalledCopy(t *testing.T) {
 	self := filepath.Join(download, exeName)
 	writeFile(t, self, "version 1")
 	var r recorder
-	if _, err := ensure(self, "1.0.0", l, r.register, r.start); err != nil {
+	if _, err := ensure(self, "1.0.0", l, r.installer()); err != nil {
 		t.Fatal(err)
 	}
 	// Same length, different bytes: only the hash tells them apart.
 	writeFile(t, self, "version 2")
 
-	if _, err := ensure(self, "1.0.1", l, r.register, r.start); err != nil {
+	if _, err := ensure(self, "1.0.1", l, r.installer()); err != nil {
 		t.Fatal(err)
 	}
 	if got := readFile(t, l.Target()); got != "version 2" {
@@ -221,7 +236,7 @@ func TestInstalledCopyRunsAsTheApp(t *testing.T) {
 	writeFile(t, l.Target()+".old", "left over")
 	var r recorder
 
-	handled, err := ensure(l.Target(), "1.0.0", l, r.register, r.start)
+	handled, err := ensure(l.Target(), "1.0.0", l, r.installer())
 	if err != nil || handled {
 		t.Fatalf("ensure = %v, %v; want the installed copy to keep running", handled, err)
 	}
@@ -238,7 +253,7 @@ func TestUninstallRemovesOnlyInstalledFiles(t *testing.T) {
 	self := filepath.Join(download, exeName)
 	writeFile(t, self, "version 1")
 	var r recorder
-	if _, err := ensure(self, "1.0.0", l, r.register, r.start); err != nil {
+	if _, err := ensure(self, "1.0.0", l, r.installer()); err != nil {
 		t.Fatal(err)
 	}
 	writeFile(t, filepath.Join(l.Dir, "notes.txt"), "the user's own file")
@@ -263,5 +278,212 @@ func TestPortableSkipsInstalling(t *testing.T) {
 	t.Setenv("DOUBLETAKE_PORTABLE", "1")
 	if !Portable(nil) {
 		t.Fatal("DOUBLETAKE_PORTABLE=1 was not recognised")
+	}
+}
+
+func TestFirstInstallDoesNotAsk(t *testing.T) {
+	l, download := testLayout(t)
+	self := filepath.Join(download, exeName)
+	writeFile(t, self, "version 1")
+	r := recorder{choice: ChoiceQuit}
+	if _, err := ensure(self, "1.0.0", l, r.installer()); err != nil {
+		t.Fatal(err)
+	}
+	if len(r.asked) != 0 {
+		t.Fatalf("asked %v although nothing was installed", r.asked)
+	}
+	if got := readFile(t, l.Target()); got != "version 1" {
+		t.Fatalf("installed exe = %q", got)
+	}
+}
+
+func TestDifferentVersionAsksAndRespectsTheAnswer(t *testing.T) {
+	for _, c := range []struct {
+		choice      Choice
+		wantHandled bool
+		wantExe     string
+		wantStarted int
+	}{
+		{ChoiceInstall, true, "version 2", 1},
+		{ChoicePortable, false, "version 1", 0},
+		{ChoiceQuit, true, "version 1", 0},
+	} {
+		l, download := testLayout(t)
+		self := filepath.Join(download, exeName)
+		writeFile(t, self, "version 1")
+		setup := recorder{}
+		if _, err := ensure(self, "1.0.0", l, setup.installer()); err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, self, "version 2")
+		r := recorder{choice: c.choice, installed: "1.0.0"}
+		handled, err := ensure(self, "0.9.0", l, r.installer())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if handled != c.wantHandled {
+			t.Errorf("choice %d: handled = %v, want %v", c.choice, handled, c.wantHandled)
+		}
+		if len(r.asked) != 1 || r.asked[0].InstalledVersion != "1.0.0" || r.asked[0].ThisVersion != "0.9.0" || !samePath(r.asked[0].Target, l.Target()) {
+			t.Errorf("choice %d: asked %+v", c.choice, r.asked)
+		}
+		if got := readFile(t, l.Target()); got != c.wantExe {
+			t.Errorf("choice %d: installed exe = %q, want %q", c.choice, got, c.wantExe)
+		}
+		if len(r.started) != c.wantStarted {
+			t.Errorf("choice %d: started %v", c.choice, r.started)
+		}
+	}
+}
+
+func TestIsRunning(t *testing.T) {
+	l, _ := testLayout(t)
+	if err := os.MkdirAll(l.Dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	testBinary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := copyFile(testBinary, l.Target()); err != nil {
+		t.Fatal(err)
+	}
+	if IsRunning(l.Target()) {
+		t.Fatal("a program that is not running counts as running")
+	}
+	if IsRunning(filepath.Join(l.Dir, "missing.exe")) {
+		t.Fatal("a missing file counts as running")
+	}
+	running := exec.Command(l.Target(), "-test.run=^TestHelperKeepsRunning$")
+	running.Env = append(os.Environ(), "DOUBLETAKE_INSTALL_HELPER=1")
+	if err := running.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = running.Process.Kill()
+		_ = running.Wait()
+	}()
+	time.Sleep(300 * time.Millisecond)
+	if !IsRunning(l.Target()) {
+		t.Fatal("a running program does not count as running")
+	}
+}
+
+func installedForUpdate(t *testing.T) (Layout, string, *recorder) {
+	t.Helper()
+	l, download := testLayout(t)
+	self := filepath.Join(download, exeName)
+	writeFile(t, self, "version 1")
+	writeFile(t, filepath.Join(download, "doubletake-cli.exe"), "cli 1")
+	r := &recorder{}
+	if _, err := ensure(self, "1.0.0", l, r.installer()); err != nil {
+		t.Fatal(err)
+	}
+	staged := filepath.Join(l.Dir, updateDirName)
+	if err := os.MkdirAll(staged, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return l, staged, r
+}
+
+func TestUpdateKeepsThePreviousFilesUntilRollback(t *testing.T) {
+	l, staged, r := installedForUpdate(t)
+	writeFile(t, filepath.Join(staged, exeName), "version 2")
+	writeFile(t, filepath.Join(staged, "doubletake-cli.exe"), "cli 2")
+	applied, err := applyUpdate(l, map[string]string{
+		exeName:              filepath.Join(staged, exeName),
+		"doubletake-cli.exe": filepath.Join(staged, "doubletake-cli.exe"),
+	}, "2.0.0", "1.0.0", r.register)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := readFile(t, l.Target()); got != "version 2" {
+		t.Fatalf("installed exe = %q", got)
+	}
+	if got := readFile(t, l.Target()+previousSuffix); got != "version 1" {
+		t.Fatalf("previous exe = %q", got)
+	}
+	if r.registered[len(r.registered)-1] != "2.0.0" {
+		t.Fatalf("registered = %v", r.registered)
+	}
+	// While the update is checked, starting the installed copy keeps the
+	// previous files.
+	cleanupReplaced(l.Dir, true)
+	if _, err := os.Stat(l.Target() + previousSuffix); err != nil {
+		t.Fatal("the previous exe was cleaned up during the check")
+	}
+
+	if err := applied.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if got := readFile(t, l.Target()); got != "version 1" {
+		t.Fatalf("exe after rollback = %q", got)
+	}
+	if got := readFile(t, filepath.Join(l.Dir, "doubletake-cli.exe")); got != "cli 1" {
+		t.Fatalf("CLI after rollback = %q", got)
+	}
+	if _, err := os.Stat(l.Target() + previousSuffix); !os.IsNotExist(err) {
+		t.Fatal("rollback left a previous file")
+	}
+	if r.registered[len(r.registered)-1] != "1.0.0" {
+		t.Fatalf("rollback registered %v", r.registered)
+	}
+}
+
+func TestSuccessfulUpdateCleansUpOnNextStart(t *testing.T) {
+	l, staged, r := installedForUpdate(t)
+	writeFile(t, filepath.Join(staged, exeName), "version 2")
+	if _, err := applyUpdate(l, map[string]string{exeName: filepath.Join(staged, exeName)}, "2.0.0", "1.0.0", r.register); err != nil {
+		t.Fatal(err)
+	}
+	if got := readFile(t, filepath.Join(l.Dir, "doubletake-cli.exe")); got != "cli 1" {
+		t.Fatalf("a companion that was not in the update changed: %q", got)
+	}
+	handled, err := ensure(l.Target(), "2.0.0", l, r.installer())
+	if err != nil || handled {
+		t.Fatalf("ensure = %v, %v", handled, err)
+	}
+	for _, path := range []string{l.Target() + previousSuffix, staged} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Errorf("%s was not cleaned up", path)
+		}
+	}
+}
+
+func TestFailedUpdateStepRestoresEverything(t *testing.T) {
+	l, staged, r := installedForUpdate(t)
+	writeFile(t, filepath.Join(staged, exeName), "version 2")
+	// The CLI download is missing, so moving it into place fails after
+	// doubletake.exe was already replaced.
+	_, err := applyUpdate(l, map[string]string{
+		exeName:              filepath.Join(staged, exeName),
+		"doubletake-cli.exe": filepath.Join(staged, "missing.exe"),
+	}, "2.0.0", "1.0.0", r.register)
+	if err == nil {
+		t.Fatal("an update with a missing file was applied")
+	}
+	if got := readFile(t, l.Target()); got != "version 1" {
+		t.Fatalf("exe after a failed update = %q", got)
+	}
+	if got := readFile(t, filepath.Join(l.Dir, "doubletake-cli.exe")); got != "cli 1" {
+		t.Fatalf("CLI after a failed update = %q", got)
+	}
+	if r.registered[len(r.registered)-1] != "1.0.0" {
+		t.Fatalf("a failed update registered %v", r.registered)
+	}
+}
+
+func TestUpdateRefusesUnknownFiles(t *testing.T) {
+	l, staged, r := installedForUpdate(t)
+	writeFile(t, filepath.Join(staged, exeName), "version 2")
+	writeFile(t, filepath.Join(staged, "evil.dll"), "x")
+	if _, err := applyUpdate(l, map[string]string{
+		exeName:    filepath.Join(staged, exeName),
+		"evil.dll": filepath.Join(staged, "evil.dll"),
+	}, "2.0.0", "1.0.0", r.register); err == nil {
+		t.Fatal("an update with an unexpected file was applied")
+	}
+	if got := readFile(t, l.Target()); got != "version 1" {
+		t.Fatalf("exe = %q", got)
 	}
 }

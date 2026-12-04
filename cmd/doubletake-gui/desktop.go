@@ -31,6 +31,7 @@ type desktopBackend interface {
 	setMuted(string, bool) daemon.Response
 	setVolume(string, int) daemon.Response
 	setCloudflareDNS(bool) daemon.Response
+	installUpdate() daemon.Response
 }
 
 type desktop struct {
@@ -51,12 +52,17 @@ type desktop struct {
 	// touches the DNS settings until they press Continue.
 	dnsPrompt              *bool
 	dnsCancel, dnsContinue widget.Clickable
-	devices                map[deviceKey]*widget.Clickable
-	sessions               map[string]*streamControls
-	pending                *daemon.StreamInfo
-	focusCredential        bool
-	toasts                 []toast
-	errors                 []*errorPopup
+
+	// updatePrompt is true while the update dialog waits for an answer.
+	updatePrompt                         bool
+	updateButton, updateLater, updateNow widget.Clickable
+
+	devices         map[deviceKey]*widget.Clickable
+	sessions        map[string]*streamControls
+	pending         *daemon.StreamInfo
+	focusCredential bool
+	toasts          []toast
+	errors          []*errorPopup
 	// lastErrorID and lastSystemMessage are the daemon error and startup
 	// problem already shown, so each one pops up once.
 	lastErrorID       uint64
@@ -251,6 +257,7 @@ func (d *desktop) update(gtx layout.Context) {
 	}
 	if d.pending != nil {
 		d.dnsPrompt = nil
+		d.updatePrompt = false
 		d.updateCredential(gtx)
 		return
 	}
@@ -258,8 +265,16 @@ func (d *desktop) update(gtx layout.Context) {
 		d.updateDNSPrompt(gtx)
 		return
 	}
+	if d.updatePrompt {
+		d.updateUpdatePrompt(gtx)
+		return
+	}
+	if d.updateButton.Clicked(gtx) && !d.busy[updateTarget] && d.state.Update.Version != "" {
+		d.updatePrompt = true
+	}
 	if d.cloudflareDNS.Clicked(gtx) && !d.busy[cloudflareDNSTarget] {
-		enable := d.state.CloudflareDNS != netdns.StateOn
+		// Partly on counts as on: the click restores what DoubleTake changed.
+		enable := d.state.CloudflareDNS == netdns.StateOff
 		d.dnsPrompt = &enable
 	}
 	if d.clearSearch.Clicked(gtx) {
@@ -387,6 +402,35 @@ func (d *desktop) setCloudflareDNS(enable bool) {
 	d.command(cloudflareDNSTarget, message, func() daemon.Response {
 		return d.backend.setCloudflareDNS(enable)
 	})
+}
+
+// updateTarget keys the update in busy while it downloads.
+const updateTarget = "update"
+
+// updateUpdatePrompt handles the update dialog. Escape means later.
+func (d *desktop) updateUpdatePrompt(gtx layout.Context) {
+	for {
+		e, ok := gtx.Event(key.Filter{Name: key.NameEscape})
+		if !ok {
+			break
+		}
+		if k, ok := e.(key.Event); ok && k.State == key.Press {
+			d.updatePrompt = false
+			return
+		}
+	}
+	if d.updateLater.Clicked(gtx) {
+		d.updatePrompt = false
+		return
+	}
+	if d.updateNow.Clicked(gtx) {
+		d.updatePrompt = false
+		message := d.tr("Download page opened.", "Downloadseite geöffnet.")
+		if d.state.Update.CanInstall {
+			message = fmt.Sprintf(d.tr("Installing DoubleTake %s…", "DoubleTake %s wird installiert…"), d.state.Update.Version)
+		}
+		d.command(updateTarget, message, d.backend.installUpdate)
+	}
 }
 
 func receiverName(name string) string {

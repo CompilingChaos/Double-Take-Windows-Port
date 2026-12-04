@@ -260,6 +260,7 @@ var glyphStrokes = map[string][][]f32.Point{
 	"alert":      {{{X: 12, Y: 6.5}, {X: 12, Y: 13.5}}, {{X: 12, Y: 17}, {X: 12, Y: 17.6}}},
 	"check":      {{{X: 5, Y: 12.5}, {X: 10, Y: 17.5}, {X: 19, Y: 7}}},
 	"copy":       {{{X: 5, Y: 15}, {X: 4, Y: 15}, {X: 4, Y: 4}, {X: 15, Y: 4}, {X: 15, Y: 5}}},
+	"download":   {{{X: 12, Y: 3}, {X: 12, Y: 15}}, {{X: 7, Y: 10}, {X: 12, Y: 15}, {X: 17, Y: 10}}, {{X: 4, Y: 17}, {X: 4, Y: 20}, {X: 20, Y: 20}, {X: 20, Y: 17}}},
 }
 
 func glyph(gtx layout.Context, bounds image.Rectangle, name string, fg color.NRGBA) {

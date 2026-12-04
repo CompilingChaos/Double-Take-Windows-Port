@@ -36,7 +36,7 @@ func (d *desktop) layout(gtx layout.Context) {
 	}
 	drawImage(gtx, d.background, image.Rectangle{Max: size})
 	body := gtx
-	if d.pending != nil || d.dnsPrompt != nil {
+	if d.pending != nil || d.dnsPrompt != nil || d.updatePrompt {
 		body = gtx.Disabled()
 	}
 	w, h := int(float32(size.X)/gtx.Metric.PxPerDp), int(float32(size.Y)/gtx.Metric.PxPerDp)
@@ -51,6 +51,8 @@ func (d *desktop) layout(gtx layout.Context) {
 		d.pairingDialog(gtx, w, h, *d.pending)
 	} else if d.dnsPrompt != nil {
 		d.dnsWarningDialog(gtx, w, h, *d.dnsPrompt)
+	} else if d.updatePrompt {
+		d.updateDialog(gtx, w, h)
 	}
 	// Error pop-ups sit in the bottom-right corner; brief notices stack above.
 	d.toastStack(gtx, w, d.errorStack(gtx, w, h))
@@ -72,22 +74,50 @@ func (d *desktop) topbar(gtx layout.Context, w int) {
 	right := dp(gtx, w-28)
 	d.statusPill(gtx, right, dp(gtx, 22), service, green, muted, rgba(0x0c192c, 158), line, false)
 	pillWidth := d.width(gtx, 12, font.Normal, service) + dp(gtx, 41)
-	d.cloudflareDNSButton(gtx, right-pillWidth-dp(gtx, 12))
+	left := d.cloudflareDNSButton(gtx, right-pillWidth-dp(gtx, 12))
+	d.updateAvailableButton(gtx, left-dp(gtx, 12))
+}
+
+// updateAvailableButton draws the update button ending at the right edge
+// given in pixels, when GitHub has a newer release.
+func (d *desktop) updateAvailableButton(gtx layout.Context, right int) {
+	available := d.state.Update
+	if available.Version == "" {
+		return
+	}
+	label := fmt.Sprintf(d.tr("Update to %s", "Update auf %s"), available.Version)
+	control := gtx
+	if d.busy[updateTarget] {
+		label = d.tr("Downloading update…", "Update wird geladen…")
+		if !available.CanInstall {
+			label = d.tr("Opening…", "Wird geöffnet…")
+		}
+		control = gtx.Disabled()
+	}
+	width := d.width(gtx, 12, font.SemiBold, label) + dp(gtx, 49)
+	r := image.Rect(right-width, dp(gtx, 22), right, dp(gtx, 55))
+	d.button(control, r, &d.updateButton, 18, rgba(0x0f2a4a, 190), color.NRGBA{}, rgba(0x67b2ff, 90), blue, label, "download", 12)
 }
 
 // cloudflareDNSButton draws the DNS switch ending at the right edge given in
-// pixels. It is hidden until the adapters have been read, and where the
-// setting cannot be changed.
-func (d *desktop) cloudflareDNSButton(gtx layout.Context, right int) {
+// pixels and returns its left edge. It is hidden until the adapters have
+// been read, and where the setting cannot be changed.
+func (d *desktop) cloudflareDNSButton(gtx layout.Context, right int) int {
 	state := d.state.CloudflareDNS
-	if state != netdns.StateOn && state != netdns.StateOff {
-		return
-	}
 	label := d.tr("Use Cloudflare DNS", "Cloudflare-DNS nutzen")
 	fill, border, fg := rgba(0x0c192c, 158), line, muted
-	if state == netdns.StateOn {
+	switch state {
+	case netdns.StateOff:
+	case netdns.StateOn:
 		label = d.tr("Cloudflare DNS on", "Cloudflare-DNS aktiv")
 		fill, border, fg = rgba(0x123a33, 190), rgba(0x54dca2, 90), green
+	case netdns.StatePartial:
+		// A network adapter is not on Cloudflare: one added since, or
+		// changed in Windows Settings. Clicking restores everything.
+		label = d.tr("Cloudflare DNS partly on", "Cloudflare-DNS teilweise aktiv")
+		fill, border, fg = rgba(0x2b2210, 190), rgba(0xf5b54a, 90), rgb(0xf5c46a)
+	default:
+		return right + dp(gtx, 12)
 	}
 	control := gtx
 	if d.busy[cloudflareDNSTarget] {
@@ -97,6 +127,51 @@ func (d *desktop) cloudflareDNSButton(gtx layout.Context, right int) {
 	width := d.width(gtx, 12, font.SemiBold, label) + dp(gtx, 49)
 	r := image.Rect(right-width, dp(gtx, 22), right, dp(gtx, 55))
 	d.button(control, r, &d.cloudflareDNS, 18, fill, color.NRGBA{}, border, fg, label, "lock", 12)
+	return r.Min.X
+}
+
+// updateDialog asks before DoubleTake downloads and installs an update.
+func (d *desktop) updateDialog(gtx layout.Context, w, h int) {
+	available := d.state.Update
+	box(gtx, rect(gtx, 0, 0, w, h), 0, rgba(0x02060c, 179), color.NRGBA{})
+	width := min(470, w-44)
+	textWidth := width - 54
+	title := fmt.Sprintf(d.tr("DoubleTake %s is available", "DoubleTake %s ist verfügbar"), available.Version)
+	body := fmt.Sprintf(d.tr(
+		"DoubleTake will download version %s from GitHub, check it against the release's SHA-256 checksum, install it and restart. Active AirPlay streams stop while it restarts.",
+		"DoubleTake lädt Version %s von GitHub herunter, prüft sie mit der SHA-256-Prüfsumme des Releases, installiert sie und startet neu. Laufende AirPlay-Übertragungen werden dabei beendet."), available.Version)
+	note := fmt.Sprintf(d.tr(
+		"If the new version does not start, DoubleTake goes back to version %s by itself.",
+		"Falls die neue Version nicht startet, kehrt DoubleTake von selbst zu Version %s zurück."), version)
+	confirm := d.tr("Update now", "Jetzt aktualisieren")
+	if !available.CanInstall {
+		body = d.tr(
+			"This copy of DoubleTake runs without being installed (portable), so it does not update itself. You can download the new version from its GitHub release page.",
+			"Diese Kopie von DoubleTake läuft ohne Installation (portabel) und aktualisiert sich daher nicht selbst. Du kannst die neue Version von ihrer GitHub-Releaseseite herunterladen.")
+		note = ""
+		confirm = d.tr("Open download page", "Downloadseite öffnen")
+	}
+	bodyHeight := d.textHeight(gtx, textWidth, 13, font.Normal, "", body, 0)
+	noteHeight := 0
+	if note != "" {
+		noteHeight = d.textHeight(gtx, textWidth, 13, font.Normal, "", note, 0) + 14
+	}
+	height := 128 + bodyHeight + noteHeight + 28 + 48 + 27
+	x, y := (w-width)/2, max(20, (h-height)/2)
+	gradient(gtx, rect(gtx, x, y, width, height), 24, rgb(0x0f1d33), rgb(0x080f1c), rgba(0x67b2ff, 70))
+	box(gtx, rect(gtx, x+27, y+27, 45, 45), 14, rgba(0x67b2ff, 36), rgba(0x67b2ff, 60))
+	glyph(gtx, rect(gtx, x+38, y+38, 23, 23), "download", blue)
+	d.label(gtx, rect(gtx, x+27, y+90, textWidth, 30), layout.W, 22, font.Bold, ink, title)
+	top := y + 128
+	top += d.paragraph(gtx, x+27, top, textWidth, 13, font.Normal, "", muted, body, 0)
+	if note != "" {
+		top += 14
+		top += d.paragraph(gtx, x+27, top, textWidth, 13, font.Normal, "", muted, note, 0)
+	}
+	top += 28
+	half := (width - 64) / 2
+	d.button(gtx, rect(gtx, x+27, top, half, 48), &d.updateLater, 14, rgba(0xffffff, 9), color.NRGBA{}, line, ink, d.tr("Later", "Später"), "", 13)
+	d.button(gtx, rect(gtx, x+37+half, top, width-64-half, 48), &d.updateNow, 14, rgb(0x2f6fb8), rgb(0x4a8fd9), color.NRGBA{}, ink, confirm, "", 13)
 }
 
 func (d *desktop) sidebar(gtx layout.Context, width, height, padding int) {

@@ -3,34 +3,54 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"unsafe"
 
 	"doubletake/internal/airplay"
+	"doubletake/internal/update"
 	"gioui.org/app"
 	"golang.org/x/sys/windows"
 )
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == update.PrintVersionFlag {
+		// The updater checks a download with this before installing it.
+		fmt.Print(version)
+		return
+	}
 	if handleInstall() {
 		return
 	}
 	go func() {
-		if err := run(); err != nil {
+		staged, err := run()
+		if err != nil {
 			showFatalWindow(err)
 			os.Exit(1)
+		}
+		if staged != nil {
+			finishUpdate(staged)
 		}
 		os.Exit(0)
 	}()
 	app.Main()
 }
 
-func run() error {
+// run shows the window until it closes. It returns an update to install,
+// after everything it started has shut down.
+func run() (*stagedUpdate, error) {
 	airplay.RestoreInterruptedSpeakerMute()
 	b, err := newBackend("127.0.0.1:0")
 	if err != nil {
-		return err
+		return nil, err
 	}
+	if err := runApp(b); err != nil {
+		return nil, err
+	}
+	return b.takeStaged(), nil
+}
+
+func runApp(b *backend) error {
 	b.setError(airplay.CheckFFmpeg())
 	stop := b.start()
 	defer stop()

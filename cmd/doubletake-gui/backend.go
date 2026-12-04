@@ -13,11 +13,13 @@ import (
 	"doubletake/internal/airplay"
 	"doubletake/internal/daemon"
 	"doubletake/internal/netdns"
+	"doubletake/internal/update"
 )
 
 // dnsRefreshInterval is how often the Cloudflare DNS button rereads the
 // adapters, so a change made in Windows Settings or a new network shows up.
-const dnsRefreshInterval = time.Minute
+// Reading is a Windows API call and a registry lookup, so it is cheap.
+const dnsRefreshInterval = 15 * time.Second
 
 type freezeHook interface {
 	ArmedState() (string, bool)
@@ -37,6 +39,46 @@ type backend struct {
 	dns           netdns.State
 	// dnsMu serializes reading and changing the DNS servers.
 	dnsMu sync.Mutex
+	// update is the newer release found on GitHub, if any; release holds
+	// its details. Both are guarded by mu.
+	update  updateInfo
+	release *update.Release
+	// staged is a downloaded and checked update waiting to be installed
+	// once the window has closed; closeWindow closes it. Guarded by mu.
+	staged      *stagedUpdate
+	closeWindow func()
+}
+
+// updateInfo is what the window shows about a newer release.
+type updateInfo struct {
+	// Version is the newer release, or "" when there is none.
+	Version string
+	// CanInstall is true for an installed copy, which updates itself; a
+	// portable copy only opens the release page.
+	CanInstall bool
+}
+
+// stagedUpdate is a verified download ready to replace the installed files.
+type stagedUpdate struct {
+	version string
+	// files maps a file name in the install folder to its download.
+	files map[string]string
+}
+
+// setCloseWindow registers how the update closes the window.
+func (b *backend) setCloseWindow(close func()) {
+	b.mu.Lock()
+	b.closeWindow = close
+	b.mu.Unlock()
+}
+
+// takeStaged returns the update to install after the window closed.
+func (b *backend) takeStaged() *stagedUpdate {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	staged := b.staged
+	b.staged = nil
+	return staged
 }
 
 type snapshot struct {
@@ -46,6 +88,7 @@ type snapshot struct {
 	FreezeArmedAction bool
 	SystemMessage     string
 	CloudflareDNS     netdns.State
+	Update            updateInfo
 }
 
 func (b *backend) setError(err error) {
@@ -68,9 +111,9 @@ func (b *backend) state() snapshot {
 	devices := b.daemon.Execute(daemon.Request{Cmd: "devices"})
 	target, frozen := b.freezeControl().ArmedState()
 	b.mu.RLock()
-	dns := b.dns
+	dns, available := b.dns, b.update
 	b.mu.RUnlock()
-	return snapshot{Status: status, Devices: devices.Devices, FreezeArmedTarget: target, FreezeArmedAction: frozen, SystemMessage: b.systemMessage(), CloudflareDNS: dns}
+	return snapshot{Status: status, Devices: devices.Devices, FreezeArmedTarget: target, FreezeArmedAction: frozen, SystemMessage: b.systemMessage(), CloudflareDNS: dns, Update: available}
 }
 
 // refreshDNS rereads whether this computer resolves names through Cloudflare.
@@ -225,6 +268,7 @@ func newBackend(socketPath string) (*backend, error) {
 func (b *backend) start() func() {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
+	b.startUpdateChecks(ctx)
 	go func() {
 		ticker := time.NewTicker(dnsRefreshInterval)
 		defer ticker.Stop()
