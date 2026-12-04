@@ -162,7 +162,7 @@ func run() int {
 		addr = device.IP
 		*port = device.Port
 		advertisement = device
-		fmt.Printf("selected: %s (%s:%d)\n", device.Name, device.IP, device.Port)
+		fmt.Printf("selected: %s (%s:%d)\n", safeTerminalText(device.Name), device.IP, device.Port)
 		if !*noAudio {
 			*noAudio = promptNoAudio()
 		}
@@ -196,7 +196,7 @@ func run() int {
 	if err != nil {
 		fatalf("get info failed: %v", err)
 	}
-	log.Printf("connected to: %s (model: %s, initialVolume: %.1f)", info.Name, info.Model, info.InitialVolume)
+	log.Printf("connected to: %s (model: %s, initialVolume: %.1f)", safeTerminalText(info.Name), safeTerminalText(info.Model), info.InitialVolume)
 	if credential == "" && info.RequiresPassword() {
 		credential = readCredential(bufio.NewReader(os.Stdin), "Enter the receiver's configured password: ")
 		if credential == "" {
@@ -570,7 +570,7 @@ func selectDevice(ctx context.Context) (*airplay.AirPlayDevice, error) {
 
 	fmt.Println("\navailable devices:")
 	for i, d := range devices {
-		fmt.Printf("  [%d] %s (%s) - %s\n", i+1, d.Name, d.Model, d.IP)
+		fmt.Printf("  [%d] %s (%s) - %s\n", i+1, safeTerminalText(d.Name), safeTerminalText(d.Model), d.IP)
 	}
 
 	fmt.Print("\nselect device [1] (q to cancel): ")

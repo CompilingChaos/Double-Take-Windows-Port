@@ -1011,3 +1011,85 @@ func rtspStatusText(status int) string {
 		return "Status"
 	}
 }
+
+func TestSetupMirrorClosesTimedOutSequentialConnectionWithoutTeardown(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen RTSP: %v", err)
+	}
+	defer listener.Close()
+
+	controlBody, err := plist.Marshal(map[string]interface{}{"skipRecord": true}, plist.BinaryFormat)
+	if err != nil {
+		t.Fatalf("marshal control response: %v", err)
+	}
+	serverErr := make(chan error, 1)
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		defer conn.Close()
+		reader := bufio.NewReader(conn)
+		control, err := readRTSPTestRequest(reader)
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		if control.method != "SETUP" {
+			serverErr <- fmt.Errorf("first request = %s, want SETUP", control.method)
+			return
+		}
+		if err := writeRTSPTestResponse(conn, 200, nil, controlBody); err != nil {
+			serverErr <- err
+			return
+		}
+		infoRequest, err := readRTSPTestRequest(reader)
+		if err != nil {
+			serverErr <- fmt.Errorf("read session GET /info: %w", err)
+			return
+		}
+		if infoRequest.method != "GET" || infoRequest.uri != "/info" {
+			serverErr <- fmt.Errorf("request after control SETUP = %s %s, want GET /info", infoRequest.method, infoRequest.uri)
+			return
+		}
+		// Leave GET /info unanswered. Its timeout poisons the sequential RTSP
+		// connection, which must be closed rather than reused for TEARDOWN.
+		next, err := readRTSPTestRequest(reader)
+		if err == io.EOF {
+			serverErr <- nil
+			return
+		}
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		serverErr <- fmt.Errorf("request after timed-out GET /info = %s, want connection close", next.method)
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	client := NewAirPlayClient("127.0.0.1", listener.Addr().(*net.TCPAddr).Port)
+	if err := client.Connect(ctx); err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	defer client.Close()
+	client.info = &ReceiverInfo{SupportedFormats: StreamFormats{ScreenStream: 0x800000}}
+
+	prepareCalls := 0
+	_, setupErr := client.SetupMirrorWithVideoPreparation(ctx, StreamConfig{NoAudio: true}, func(int, int) error {
+		prepareCalls++
+		return nil
+	})
+	var netErr net.Error
+	if !errors.As(setupErr, &netErr) || !netErr.Timeout() {
+		t.Fatalf("setup error = %v, want GET /info timeout", setupErr)
+	}
+	if prepareCalls != 0 {
+		t.Fatalf("video preparation calls = %d, want none before timed-out session info", prepareCalls)
+	}
+	if err := <-serverErr; err != nil {
+		t.Fatal(err)
+	}
+}

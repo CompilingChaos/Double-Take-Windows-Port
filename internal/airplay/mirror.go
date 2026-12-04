@@ -440,22 +440,27 @@ func audioLayoutName(layout audioConnectionLayout) string {
 	return "controlPort"
 }
 
-func (c *AirPlayClient) requestSetup(uri, phase string, request map[string]interface{}) (map[string]interface{}, map[string]string, time.Time, error) {
+// requestSetup sends one SETUP. accepted reports that the receiver answered
+// with success, so it may own session state even if the body was unusable.
+// connectionUsable is false when the request did not consume one complete
+// response, so the sequential control connection is out of step.
+func (c *AirPlayClient) requestSetup(uri, phase string, request map[string]interface{}) (response map[string]interface{}, headers map[string]string, receivedAt time.Time, accepted, connectionUsable bool, err error) {
 	body, err := plist.Marshal(request, plist.BinaryFormat)
 	if err != nil {
-		return nil, nil, time.Time{}, fmt.Errorf("marshal %s SETUP: %w", phase, err)
+		return nil, nil, time.Time{}, false, true, fmt.Errorf("marshal %s SETUP: %w", phase, err)
 	}
 	responseBody, headers, err := c.rtspRequest("SETUP", uri, "application/x-apple-binary-plist", body, nil)
-	receivedAt := time.Now()
+	receivedAt = time.Now()
 	if err != nil {
-		return nil, nil, receivedAt, fmt.Errorf("%s SETUP: %w", phase, err)
+		return nil, nil, receivedAt, false, !hasIncompleteResponse(err), fmt.Errorf("%s SETUP: %w", phase, err)
 	}
-	var response map[string]interface{}
 	if _, err := plist.Unmarshal(responseBody, &response); err != nil {
-		return nil, nil, receivedAt, fmt.Errorf("unmarshal %s SETUP response: %w", phase, err)
+		// The receiver accepted this SETUP even though its response body was not
+		// usable. The caller must still release the session it just created.
+		return nil, headers, receivedAt, true, true, fmt.Errorf("unmarshal %s SETUP response: %w", phase, err)
 	}
 	dbg("[SETUP] %s response: %+v", phase, response)
-	return response, headers, receivedAt, nil
+	return response, headers, receivedAt, true, true, nil
 }
 
 // teardownFailedMirrorSetup releases the receiver session that an accepted
@@ -499,6 +504,18 @@ func (c *AirPlayClient) teardownFailedMirrorSetup(uri string, timeout time.Durat
 		_ = c.conn.Close()
 	}
 	return err
+}
+
+// closeUnsafeMirrorControlConnection closes a control connection on which a
+// setup request did not consume one complete response. A TEARDOWN sent there
+// could read the late reply to the earlier request as its own, so the
+// connection is closed instead; the receiver releases the session with it.
+func (c *AirPlayClient) closeUnsafeMirrorControlConnection() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.conn != nil {
+		_ = c.conn.Close()
+	}
 }
 
 // setupMirrorSession selects PTP from the receiver's advertised capabilities.
@@ -602,13 +619,17 @@ func (c *AirPlayClient) setupMirrorSessionAttempt(ctx context.Context, cfg Strea
 	var receiverEventConn, dataConn net.Conn
 	setupSucceeded := false
 	acceptedSessionURI := ""
+	controlConnectionUsable := true
 	defer func() {
 		if setupSucceeded {
 			return
 		}
 		// Once SETUP has created receiver state, release it before closing the
-		// local media transports.
-		if acceptedSessionURI != "" {
+		// local media transports. If a request left the control connection out of
+		// step, close it instead of sending TEARDOWN over it.
+		if !controlConnectionUsable {
+			c.closeUnsafeMirrorControlConnection()
+		} else if acceptedSessionURI != "" {
 			if err := c.teardownFailedMirrorSetup(acceptedSessionURI, failedMirrorSetupTeardownTimeout); err != nil {
 				dbg("[TEARDOWN] failed setup cleanup for %s: %v", acceptedSessionURI, err)
 			} else {
@@ -714,7 +735,7 @@ func (c *AirPlayClient) setupMirrorSessionAttempt(ctx context.Context, cfg Strea
 	recorded := false
 
 	firstSetup := true
-	sendSetupRequest := func(uri, phase string, request map[string]interface{}) (map[string]interface{}, map[string]string, time.Time, error) {
+	sendSetupRequest := func(uri, phase string, request map[string]interface{}) (map[string]interface{}, map[string]string, time.Time, bool, bool, error) {
 		if !firstSetup {
 			return c.requestSetup(uri, phase, request)
 		}
@@ -738,11 +759,23 @@ func (c *AirPlayClient) setupMirrorSessionAttempt(ctx context.Context, cfg Strea
 	// sendSetup remembers the first SETUP the receiver accepted: that request
 	// created the receiver session a failed setup has to release.
 	sendSetup := func(uri, phase string, request map[string]interface{}) (map[string]interface{}, map[string]string, time.Time, error) {
-		response, headers, receivedAt, err := sendSetupRequest(uri, phase, request)
-		if err == nil && acceptedSessionURI == "" {
+		response, headers, receivedAt, accepted, connectionUsable, err := sendSetupRequest(uri, phase, request)
+		if !connectionUsable {
+			controlConnectionUsable = false
+		}
+		if accepted && acceptedSessionURI == "" {
 			acceptedSessionURI = uri
 		}
 		return response, headers, receivedAt, err
+	}
+	// setupRTSPRequest is rtspRequest for the other setup requests: it records
+	// when a request leaves the control connection out of step.
+	setupRTSPRequest := func(method, uri, contentType string, body []byte, headers map[string]string) ([]byte, map[string]string, error) {
+		responseBody, responseHeaders, requestErr := c.rtspRequest(method, uri, contentType, body, headers)
+		if hasIncompleteResponse(requestErr) {
+			controlConnectionUsable = false
+		}
+		return responseBody, responseHeaders, requestErr
 	}
 
 	recordSession := func() error {
@@ -751,7 +784,7 @@ func (c *AirPlayClient) setupMirrorSessionAttempt(ctx context.Context, cfg Strea
 			"Range":    "npt=0-",
 			"RTP-Info": "seq=0;rtptime=0",
 		}
-		_, responseHeaders, err := c.rtspRequest("RECORD", audioURI, "", nil, recordHeaders)
+		_, responseHeaders, err := setupRTSPRequest("RECORD", audioURI, "", nil, recordHeaders)
 		if err != nil {
 			return fmt.Errorf("RECORD: %w", err)
 		}
@@ -900,6 +933,9 @@ func (c *AirPlayClient) setupMirrorSessionAttempt(ctx context.Context, cfg Strea
 		if errors.As(refreshErr, &statusErr) {
 			dbg("[SETUP] %s GET /info fallback was declined: %v", phase, refreshErr)
 			return c.info, nil
+		}
+		if hasIncompleteResponse(refreshErr) {
+			controlConnectionUsable = false
 		}
 		return nil, fmt.Errorf("%s GET /info fallback: %w", phase, refreshErr)
 	}
@@ -1211,13 +1247,20 @@ func (c *AirPlayClient) setupMirrorSessionAttempt(ctx context.Context, cfg Strea
 		// interpret them as zero gain. Real senders send the sender's own
 		// slider value; 0 dB is this sender's fixed choice.
 		volumeBody := audioVolumeBody(false)
-		if _, _, err := c.rtspRequest("SET_PARAMETER", audioURI, "text/parameters", volumeBody, nil); err != nil {
+		if _, _, err := setupRTSPRequest("SET_PARAMETER", audioURI, "text/parameters", volumeBody, nil); err != nil {
+			if !controlConnectionUsable {
+				// A refusal is harmless, but an unfinished reply would be read as
+				// the response to the next request on this connection.
+				return nil, fmt.Errorf("SET_PARAMETER volume: %w", err)
+			}
 			dbg("[SETUP] SET_PARAMETER volume failed (non-fatal): %v", err)
 		} else {
 			dbg("[SETUP] SET_PARAMETER volume=0 sent")
 		}
 		// Send volume twice (pcap shows real senders do this)
-		_, _, _ = c.rtspRequest("SET_PARAMETER", audioURI, "text/parameters", volumeBody, nil)
+		if _, _, err := setupRTSPRequest("SET_PARAMETER", audioURI, "text/parameters", volumeBody, nil); err != nil && !controlConnectionUsable {
+			return nil, fmt.Errorf("SET_PARAMETER volume: %w", err)
+		}
 	}
 
 	if timingProtocol == timingProtocolPTP {
